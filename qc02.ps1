@@ -299,7 +299,7 @@ $toolTip.SetToolTip($numRepeats,      "Warning: High repeat counts combined with
 $toolTip.SetToolTip($numDuration,     "Total freeze time = Duration x Repeats + Interval x (Repeats-1).`nMake sure this is less than your Scan Interval.")
 $toolTip.SetToolTip($numPollInterval, "How often (in seconds) the database is queried for new errors.")
 $toolTip.SetToolTip($txtLogPath,      "Monthly error CSV files are saved here.`nFilename format: Error_log_YYYY-MM.csv")
-$toolTip.SetToolTip($txtAppLogPath,   "App start/stop and connection events are logged here.`nFilename format: AppEvent_log_YYYY-MM.csv")
+$toolTip.SetToolTip($txtAppLogPath,   "App event CSVs and QC02 audit files are saved here.`nThe audit folder is selected at app startup.")
 
 # --- Save / Load Settings ---
 $btnSaveSettings = New-Object System.Windows.Forms.Button
@@ -371,17 +371,23 @@ function Update-AuditHeartbeat {
 
 function Start-AuditSession {
     try {
-        $auditRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'QC02\Audit'
+        $auditRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($txtAppLogPath.Text)
         [void][IO.Directory]::CreateDirectory($auditRoot)
+        $auditPrefix = 'QC02_Session_' + [Environment]::MachineName + '_'
         $script:auditSessionId = [Guid]::NewGuid().ToString('N')
-        $script:auditLogPath = Join-Path $auditRoot ('Session_' + $script:auditSessionId + '.jsonl')
-        $script:auditLeasePath = Join-Path $auditRoot ($script:auditSessionId + '.active')
+        $sessionFile = $auditPrefix + $script:auditSessionId
+        $script:auditLogPath = Join-Path $auditRoot ($sessionFile + '.jsonl')
+        $script:auditLeasePath = Join-Path $auditRoot ($sessionFile + '.active')
+        $statusLabel.ToolTipText = "Audit logs: $auditRoot"
         $script:auditLease = [IO.File]::Open($script:auditLeasePath, 'CreateNew', 'ReadWrite', 'Read')
         Update-AuditHeartbeat
         [void](Write-AuditEvent 'SessionStarted' @{ ProcessId = $PID; Version = '2026-12-02' })
 
-        foreach ($marker in [IO.Directory]::EnumerateFiles($auditRoot, '*.active')) {
+        foreach ($marker in [IO.Directory]::EnumerateFiles($auditRoot, ($auditPrefix + '*.active'))) {
             if ($marker -eq $script:auditLeasePath) { continue }
+            $priorFile = [IO.Path]::GetFileNameWithoutExtension($marker)
+            $priorId = $priorFile.Substring($auditPrefix.Length)
+            if ($priorId -notmatch '^[0-9a-f]{32}$') { continue }
             try {
                 $prior = [IO.File]::Open($marker, 'Open', 'ReadWrite', 'None')
             } catch [IO.IOException] {
@@ -393,8 +399,7 @@ function Start-AuditSession {
             try {
                 $reader = [IO.StreamReader]::new($prior)
                 $lastHeartbeat = $reader.ReadToEnd()
-                $priorId = [IO.Path]::GetFileNameWithoutExtension($marker)
-                $priorLog = Join-Path $auditRoot ('Session_' + $priorId + '.jsonl')
+                $priorLog = Join-Path $auditRoot ($priorFile + '.jsonl')
                 if ([IO.File]::Exists($priorLog)) {
                     $reported = Get-Content -LiteralPath $priorLog -Tail 3 -ErrorAction Stop |
                         Select-String -SimpleMatch -Quiet '"Event":"SessionEnded"'
@@ -1327,7 +1332,6 @@ function Invoke-MonitorTick {
     $auditWarning = ''
     if ($script:auditWriteFailed -or $script:auditHeartbeatFailed) { $auditWarning = ' | Audit write problem' }
     $statusLabel.Text = "$($script:dbState) | Last successful check: $lastChecked | Query: $($global:loopCount) | Pending log writes: $($script:pendingErrors.Count)$auditWarning"
-    $statusLabel.ToolTipText = 'Audit logs: %LOCALAPPDATA%\QC02\Audit'
 }
 
 function Save-Settings {

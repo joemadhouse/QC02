@@ -1,49 +1,4 @@
-﻿param([ValidateSet('Scan', 'Deliver', 'Test', 'Baseline', 'History')][string]$QcWorker)
-
-function Get-AlertQueueFolder {
-    Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'QC02\AlertQueue'
-}
-
-function Get-AlertQueueKey([string]$sourcePath, [string]$logFolder, [string]$uid) {
-    $identity = $sourcePath.ToUpperInvariant() + [char]0 + $logFolder.ToUpperInvariant() + [char]0 + $uid.ToUpperInvariant()
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try {
-        [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-', '')
-    } finally {
-        $hash.Dispose()
-    }
-}
-
-function Write-QueuedAlert($record, [string]$sourcePath, [string]$logFolder) {
-    $folder = Get-AlertQueueFolder
-    [void][IO.Directory]::CreateDirectory($folder)
-    $key = Get-AlertQueueKey $sourcePath $logFolder $record.UID
-    $path = Join-Path $folder ($key + '.queued')
-    if ([IO.File]::Exists($path)) { return }
-
-    $receiveDate = Convert-LogReceiveTime $record.ReceiveTime $record.UID
-    $month = (Get-Date).ToString('yyyy-MM')
-    if ($receiveDate) {
-        $month = $receiveDate.ToString('yyyy-MM')
-        $record.ReceiveTime = $receiveDate.ToString('yyyy-MM-dd HH:mm:ss')
-    }
-    $entry = @{ LogFolder = $logFolder; Month = $month; Record = $record }
-    $json = ConvertTo-Json -InputObject $entry -Depth 5 -Compress
-    $sealed = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($json), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-
-    $stage = Join-Path $folder ([Guid]::NewGuid().ToString('N') + '.tmp')
-    try {
-        $file = [IO.File]::Open($stage, 'CreateNew', 'Write', 'None')
-        try {
-            $file.Write($sealed, 0, $sealed.Length)
-            $file.Flush($true)
-        } finally { $file.Dispose() }
-        try { [IO.File]::Move($stage, $path) }
-        catch [IO.IOException] { if (-not [IO.File]::Exists($path)) { throw } }
-    } finally {
-        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
-    }
-}
+﻿param([ValidateSet('Scan', 'Test', 'Baseline', 'History')][string]$QcWorker)
 
 function Get-LoggedAlertUids([string]$folder) {
     if (-not [IO.Directory]::Exists($folder)) { return }
@@ -55,7 +10,6 @@ function Get-LoggedAlertUids([string]$folder) {
 }
 
 function Invoke-ScanWorker($settings) {
-    $scanClock = [Diagnostics.Stopwatch]::StartNew()
     if (-not [IO.File]::Exists($settings.Database)) {
         throw [IO.FileNotFoundException]::new('The configured MDB could not be opened.')
     }
@@ -125,83 +79,7 @@ function Invoke-ScanWorker($settings) {
         $connection.Dispose()
     }
 
-    # Release the MDB before touching the local queue. Announce only durable records.
-    $staged = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($record in $records) {
-        Write-QueuedAlert $record $settings.Database $settings.LogFolder
-        $staged.Add($record)
-        if ($scanClock.Elapsed.TotalSeconds -ge 22) { break }
-    }
-    return @{ Records = @($staged.ToArray()) }
-}
-
-function Publish-QueuedAlertBatch($group, [string]$target) {
-    $folder = [IO.Path]::GetDirectoryName($target)
-    [void][IO.Directory]::CreateDirectory($folder)
-    $lock = [IO.File]::Open($target + '.qc02-lock', 'OpenOrCreate', 'ReadWrite', 'None')
-    $stage = $target + '.qc02-tmp'
-    try {
-        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
-        $logged = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-        $exists = [IO.File]::Exists($target)
-        if ($exists) {
-            Import-Csv -LiteralPath $target -ErrorAction Stop | ForEach-Object {
-                if (-not [string]::IsNullOrWhiteSpace($_.UID)) { [void]$logged.Add($_.UID.Trim()) }
-            }
-        }
-        $newRecords = @($group | ForEach-Object {
-            if ($logged.Add($_.Entry.Record.UID)) { $_.Entry.Record }
-        })
-        if ($newRecords.Count -gt 0) {
-            if ($exists) {
-                [IO.File]::Copy($target, $stage)
-                $newRecords | Export-Csv -LiteralPath $stage -Append -NoTypeInformation -ErrorAction Stop
-            } else {
-                $newRecords | Export-Csv -LiteralPath $stage -Encoding UTF8 -NoTypeInformation -ErrorAction Stop
-            }
-            $written = [IO.File]::Open($stage, 'Open', 'Write', 'Read')
-            try { $written.Flush($true) } finally { $written.Dispose() }
-            if ($exists) {
-                [IO.File]::Replace($stage, $target, [NullString]::Value)
-            } else {
-                [IO.File]::Move($stage, $target)
-            }
-        }
-        foreach ($item in $group) { [IO.File]::Delete($item.Path) }
-    } finally {
-        try {
-            if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
-        } finally { $lock.Dispose() }
-    }
-}
-
-function Invoke-DeliveryWorker {
-    $folder = Get-AlertQueueFolder
-    if (-not [IO.Directory]::Exists($folder)) { return @{ Pending = 0; Delivered = 0; Failures = 0 } }
-
-    # One delivery process per Windows profile, including when two watchers are open.
-    $lock = [IO.File]::Open((Join-Path $folder 'delivery.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-    try {
-        $items = New-Object 'System.Collections.Generic.List[object]'
-        $failed = 0
-        $delivered = 0
-        foreach ($path in [IO.Directory]::EnumerateFiles($folder, '*.queued')) {
-            try {
-                $plain = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-                $entry = [Text.Encoding]::UTF8.GetString($plain) | ConvertFrom-Json -ErrorAction Stop
-                $target = Join-Path $entry.LogFolder ('Error_log_' + $entry.Month + '.csv')
-                $items.Add([pscustomobject]@{ Target = $target; Path = $path; Entry = $entry })
-            } catch { $failed++ }
-        }
-        foreach ($group in ($items | Group-Object Target)) {
-            try {
-                Publish-QueuedAlertBatch $group.Group $group.Name
-                $delivered += $group.Count
-            } catch { $failed += $group.Count }
-        }
-        $pending = @([IO.Directory]::EnumerateFiles($folder, '*.queued')).Count
-        return @{ Pending = $pending; Delivered = $delivered; Failures = $failed }
-    } finally { $lock.Dispose() }
+    return @{ Records = @($records.ToArray()) }
 }
 
 function Get-UidReceiveDateTime {
@@ -398,17 +276,9 @@ if ($QcWorker) {
     $ErrorActionPreference = 'Stop'
     try {
         if ($QcWorker -in @('Scan', 'Test')) { Add-Type -AssemblyName System.Data }
-        if ($QcWorker -in @('Scan', 'Deliver')) {
-            if ($PSVersionTable.PSEdition -eq 'Core') {
-                Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
-            } else {
-                Add-Type -AssemblyName System.Security
-            }
-        }
         $request = [Console]::ReadLine().TrimStart([char]0xFEFF)
         $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request)) | ConvertFrom-Json
         $result = switch ($QcWorker) {
-            'Deliver' { Invoke-DeliveryWorker }
             'Baseline' { @{ Uids = @(Get-LoggedAlertUids $settings.LogFolder) } }
             'History' { Find-AlertHistory $settings }
             default { Invoke-ScanWorker $settings }
@@ -430,167 +300,6 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Data
 
-Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Concurrent;
-using System.Globalization;
-using System.IO;
-using System.Text;
-using System.Threading;
-
-public sealed class Qc02AuditWriter {
-    private sealed class Entry {
-        public string Kind;
-        public string Value;
-    }
-
-    private readonly BlockingCollection<Entry> queue = new BlockingCollection<Entry>(8192);
-    private readonly string root, id, prefix, logPath, markerPath;
-    private readonly Thread worker;
-    private FileStream heartbeat;
-    private bool inspected;
-    private int dropped;
-    private volatile bool failed;
-    private string terminalLine;
-
-    public Qc02AuditWriter(string root, string machine, string id) {
-        this.root = root;
-        this.id = id;
-        prefix = "QC02_Session_" + machine + "_";
-        logPath = Path.Combine(root, prefix + id + ".jsonl");
-        markerPath = Path.Combine(root, prefix + id + ".active");
-        worker = new Thread(Drain);
-        worker.IsBackground = true;
-        worker.Start();
-    }
-
-    public bool Failed { get { return failed || Volatile.Read(ref dropped) > 0; } }
-
-    public void Enqueue(string kind, string value) {
-        if (!queue.TryAdd(new Entry { Kind = kind, Value = value }))
-            Interlocked.Increment(ref dropped);
-    }
-
-    public bool Finish(string line, int maxWaitMs) {
-        terminalLine = line;
-        queue.CompleteAdding();
-        return worker.Join(maxWaitMs) && !Failed;
-    }
-
-    private void Append(string line) {
-        File.AppendAllText(logPath, line + Environment.NewLine, new UTF8Encoding(false));
-    }
-
-    private void WriteInternal(string name, string jsonDetails) {
-        string timestamp = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-        Append("{\"TimestampUtc\":\"" + timestamp + "\",\"Session\":\"" + id +
-            "\",\"Event\":\"" + name + "\",\"Details\":" + jsonDetails + "}");
-    }
-
-    private void WriteHeartbeat(string when) {
-        byte[] bytes = Encoding.ASCII.GetBytes(when);
-        heartbeat.Position = 0;
-        heartbeat.Write(bytes, 0, bytes.Length);
-        heartbeat.Flush(true);
-    }
-
-    private static bool HasEnded(string path) {
-        if (!File.Exists(path)) return false;
-        using (var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
-            file.Seek(Math.Max(0, file.Length - 4096), SeekOrigin.Begin);
-            using (var reader = new StreamReader(file))
-                return reader.ReadToEnd().Contains("\"Event\":\"SessionEnded\"");
-        }
-    }
-
-    private void RecoverPreviousSessions() {
-        foreach (string path in Directory.EnumerateFiles(root, prefix + "*.active")) {
-            string previous = Path.GetFileNameWithoutExtension(path).Substring(prefix.Length);
-            Guid ignored;
-            if (previous == id || !Guid.TryParseExact(previous, "N", out ignored)) continue;
-            try {
-                string text;
-                using (var lease = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                using (var reader = new StreamReader(lease)) text = reader.ReadToEnd();
-
-                if (!HasEnded(Path.ChangeExtension(path, ".jsonl"))) {
-                    DateTime timestamp;
-                    string last = DateTime.TryParseExact(text, "o", CultureInfo.InvariantCulture,
-                        DateTimeStyles.RoundtripKind, out timestamp)
-                        ? "\"" + timestamp.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) + "\""
-                        : "null";
-                    WriteInternal("PreviousSessionInterrupted",
-                        "{\"PreviousSession\":\"" + previous + "\",\"LastHeartbeatUtc\":" + last + "}");
-                }
-                File.Delete(path);
-            } catch (IOException) {
-                // A live session holds an exclusive write lease. Stale unreadable files remain for another launch.
-            } catch (UnauthorizedAccessException) {
-                failed = true;
-            }
-        }
-    }
-
-    private void OpenSink() {
-        if (heartbeat == null) {
-            Directory.CreateDirectory(root);
-            heartbeat = File.Open(markerPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
-            WriteHeartbeat(DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
-        }
-        if (!inspected) {
-            RecoverPreviousSessions();
-            inspected = true;
-        }
-    }
-
-    private void WriteLegacyEvent(string row) {
-        string path = Path.Combine(root, "AppEvent_log_" + DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture) + ".csv");
-        using (var file = File.Open(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read))
-        using (var writer = new StreamWriter(file, new UTF8Encoding(false))) {
-            bool empty = file.Length == 0;
-            file.Seek(0, SeekOrigin.End);
-            if (empty) writer.WriteLine("\"Timestamp\",\"Event\"");
-            writer.WriteLine(row);
-        }
-    }
-
-    private void Drain() {
-        bool clean = false;
-        try {
-            foreach (var entry in queue.GetConsumingEnumerable()) {
-                try {
-                    OpenSink();
-                    if (entry.Kind == "Heartbeat") WriteHeartbeat(entry.Value);
-                    else if (entry.Kind == "Legacy") WriteLegacyEvent(entry.Value);
-                    else Append(entry.Value);
-                    int lost = Interlocked.Exchange(ref dropped, 0);
-                    if (lost > 0) {
-                        try { WriteInternal("AuditEventsDropped", "{\"Count\":" + lost.ToString(CultureInfo.InvariantCulture) + "}"); }
-                        catch { Interlocked.Add(ref dropped, lost); throw; }
-                    }
-                    failed = false;
-                } catch (Exception) {
-                    Interlocked.Increment(ref dropped);
-                    failed = true;
-                }
-            }
-            OpenSink();
-            Append(terminalLine);
-            clean = true;
-        } catch (Exception) {
-            failed = true;
-        } finally {
-            if (heartbeat != null) heartbeat.Dispose();
-            if (clean) {
-                try { File.Delete(markerPath); }
-                catch (IOException) { failed = true; }
-                catch (UnauthorizedAccessException) { failed = true; }
-            }
-        }
-    }
-}
-'@ -ErrorAction Stop
-
 # --- Global Variables ---
 $global:processedUIDSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $global:isMonitoring  = $false
@@ -608,12 +317,13 @@ $global:appClosePassword = "1001"
 $script:lastSuccess = $null
 $script:dbState = 'Stopped'
 $script:dbFailures = 0
-$script:closeOutcome = 'WindowClosed'
 $script:jobs = @{}
-$script:deliveryNeeded = $true
-$script:nextDelivery = [datetime]::UtcNow
-$script:deliveryStatus = 'checking queue'
+$script:pendingErrors = New-Object 'System.Collections.Generic.Queue[object]'
+$script:pendingErrorKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$script:nextCsvWrite = [datetime]::MinValue
 $script:displayQueue = New-Object 'System.Collections.Generic.Queue[object]'
+$script:failedCsvFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$script:blinkOn = $false
 $script:historyRows = New-Object 'System.Collections.Generic.Queue[object]'
 $script:generation = 0
 $script:workerScriptPath = $PSCommandPath
@@ -880,12 +590,12 @@ Add-SettingRow "New Alerts Per Scan:" 383 $numScanLimit
 
 # Tooltips
 $toolTip = New-Object System.Windows.Forms.ToolTip
-$toolTip.SetToolTip($numScanLimit, 'Maximum new alerts staged per scan. Unprocessed errors remain eligible for the next scan.')
+$toolTip.SetToolTip($numScanLimit, 'Maximum new alerts returned per scan. Unprocessed errors remain eligible for the next scan.')
 $toolTip.SetToolTip($numRepeats,      "Warning: High repeat counts combined with long Duration/Interval`nwill freeze the UI until all beeps finish.`nKeep total beep time well under your Scan Interval.")
 $toolTip.SetToolTip($numDuration,     "Total freeze time = Duration x Repeats + Interval x (Repeats-1).`nMake sure this is less than your Scan Interval.")
 $toolTip.SetToolTip($numPollInterval, "How often (in seconds) the database is queried for new errors.")
 $toolTip.SetToolTip($txtLogPath,      "Monthly error CSV files are saved here.`nFilename format: Error_log_YYYY-MM.csv")
-$toolTip.SetToolTip($txtAppLogPath,   "App event CSVs and QC02 audit files are saved here.`nThe audit folder is selected at app startup.")
+$toolTip.SetToolTip($txtAppLogPath,   "App start/stop and connection events are logged here.`nFilename format: AppEvent_log_YYYY-MM.csv")
 
 # --- Save / Load Settings ---
 $btnSaveSettings = New-Object System.Windows.Forms.Button
@@ -900,13 +610,6 @@ $btnLoadSettings.Location = New-Object System.Drawing.Point(330, 433)
 $btnLoadSettings.Size = New-Object System.Drawing.Size(120, 30)
 $tabSettings.Controls.Add($btnLoadSettings)
 
-$chkDiagnosticLog = New-Object System.Windows.Forms.CheckBox
-$chkDiagnosticLog.Text = 'Detailed diagnostic logging (this session)'
-$chkDiagnosticLog.AutoSize = $true
-$chkDiagnosticLog.Location = New-Object System.Drawing.Point(200, 479)
-$tabSettings.Controls.Add($chkDiagnosticLog)
-$toolTip.SetToolTip($chkDiagnosticLog, 'Temporarily record clicks, views, and individual query cycles. Resets when QC02 restarts.')
-
 # ==============================================================================
 # 5. UI SETUP: Status Bar
 # ==============================================================================
@@ -920,68 +623,6 @@ $form.Controls.Add($statusBar)
 # ==============================================================================
 # 6. CORE LOGIC & FUNCTIONS
 # ==============================================================================
-
-# Only action names and metadata enter the audit stream.
-function Format-AuditEvent([string]$eventName, [hashtable]$details) {
-    [ordered]@{
-        TimestampUtc = [datetime]::UtcNow.ToString('o')
-        Session = $script:auditSessionId
-        Event = $eventName
-        Details = $details
-    } | ConvertTo-Json -Compress -Depth 4
-}
-
-function Write-AuditEvent([string]$eventName, [hashtable]$details = @{}) {
-    if ($script:auditWriter) {
-        $script:auditWriter.Enqueue('Event', (Format-AuditEvent $eventName $details))
-    }
-}
-
-function Write-DiagnosticEvent([string]$eventName, [hashtable]$details = @{}) {
-    if ($chkDiagnosticLog.Checked) {
-        Write-AuditEvent $eventName $details
-    }
-}
-
-$chkDiagnosticLog.Add_CheckedChanged({
-    Write-AuditEvent 'DiagnosticLoggingChanged' @{ Enabled = $chkDiagnosticLog.Checked }
-})
-
-function Start-AuditSession {
-    try {
-        $auditRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($txtAppLogPath.Text)
-        $script:auditSessionId = [Guid]::NewGuid().ToString('N')
-        $script:auditWriter = [Qc02AuditWriter]::new($auditRoot, [Environment]::MachineName, $script:auditSessionId)
-        $statusLabel.ToolTipText = "Audit logs: $auditRoot"
-        Write-AuditEvent 'SessionStarted' @{ ProcessId = $PID; Version = '2026-12-02' }
-    } catch {
-        $statusLabel.Text = 'Could not initialize the audit writer.'
-        [Diagnostics.Debug]::WriteLine($_.Exception.GetType().FullName)
-    }
-}
-
-function Update-AuditHeartbeat {
-    if ($script:auditWriter) {
-        $script:auditWriter.Enqueue('Heartbeat', [datetime]::UtcNow.ToString('o'))
-    }
-}
-
-function Complete-AuditSession([string]$outcome) {
-    if ($script:auditWriter) {
-        $ending = Format-AuditEvent 'SessionEnded' @{ Outcome = $outcome }
-        [void]$script:auditWriter.Finish($ending, 1500)
-    }
-}
-
-function Register-AuditButtons([System.Collections.IDictionary]$buttons) {
-    foreach ($entry in $buttons.GetEnumerator()) {
-        $entry.Value.Name = $entry.Key
-        $entry.Value.Add_Click({
-            param($sender, $eventArgs)
-            [void](Write-DiagnosticEvent 'ControlClicked' @{ Control = $sender.Name })
-        })
-    }
-}
 
 function Start-CustomBeepAsync {
     if ($global:isMuted -or $global:isBeeping) { return }
@@ -1008,9 +649,8 @@ function Start-CustomBeepAsync {
     try {
         $global:beepPowerShell = [PowerShell]::Create()
         $global:beepAsyncResult = $global:beepPowerShell.AddScript($script).AddArgument($beepSettings).BeginInvoke()
-        [void](Write-DiagnosticEvent 'AlertStarted')
     } catch {
-        [void](Write-AuditEvent 'AlertFailed' @{ Stage = 'Start'; ErrorType = $_.Exception.GetType().Name })
+        [void](Write-OperationalEvent 'AlertFailed' @{ Stage = 'Start'; ErrorType = $_.Exception.GetType().Name })
         if ($global:beepPowerShell) { $global:beepPowerShell.Dispose() }
         $global:beepPowerShell = $null
         $global:beepAsyncResult = $null
@@ -1025,9 +665,8 @@ function Start-CustomBeepAsync {
             if ($global:beepAsyncResult -and $global:beepAsyncResult.IsCompleted) {
                 try {
                     $global:beepPowerShell.EndInvoke($global:beepAsyncResult) | Out-Null
-                    [void](Write-DiagnosticEvent 'AlertCompleted')
                 } catch {
-                    [void](Write-AuditEvent 'AlertFailed' @{ Stage = 'Complete'; ErrorType = $_.Exception.GetType().Name })
+                    [void](Write-OperationalEvent 'AlertFailed' @{ Stage = 'Complete'; ErrorType = $_.Exception.GetType().Name })
                 } finally {
                     if ($global:beepPowerShell) { $global:beepPowerShell.Dispose() }
                     $global:beepPowerShell = $null
@@ -1043,12 +682,95 @@ function Start-CustomBeepAsync {
 
 
 
-# Keep the existing monthly app event CSV in the configured audit folder.
 function Write-AppEventLog([string]$message) {
-    if ($script:auditWriter) {
-        $row = '"' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + '","' + $message.Replace('"', '""') + '"'
-        $script:auditWriter.Enqueue('Legacy', $row)
+    $log_path = $txtAppLogPath.Text
+    if ([string]::IsNullOrWhiteSpace($log_path)) { return }
+    $monthStamp = (Get-Date).ToString("yyyy-MM")
+    $log_file   = Join-Path $log_path "AppEvent_log_$monthStamp.csv"
+
+    if (-not (Test-Path -LiteralPath $log_path)) {
+        try {
+            New-Item -ItemType Directory -Path $log_path -Force -ErrorAction Stop | Out-Null
+        } catch {
+            [System.Diagnostics.Debug]::WriteLine("Failed to create app log folder: $($_.Exception.Message)")
+            if ($statusLabel) { $statusLabel.Text = "Failed to create app log folder." }
+            return
+        }
     }
+
+    $entry = [PSCustomObject]@{
+        Timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        Event     = $message
+    }
+
+    $maxRetry = 3
+    for ($i = 1; $i -le $maxRetry; $i++) {
+        try {
+            $entry | Export-Csv -LiteralPath $log_file -Append -NoTypeInformation -ErrorAction Stop
+            return
+        } catch {
+            if ($i -eq $maxRetry) {
+                [System.Diagnostics.Debug]::WriteLine("Failed to write app event log: $($_.Exception.Message)")
+                if ($statusLabel) { $statusLabel.Text = "Failed to write app event log." }
+                return
+            }
+
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
+function ConvertTo-LogReceiveTimeText {
+    param(
+        $value,
+        [string]$uid = $null
+    )
+
+    if ($null -eq $value -or $value -eq [DBNull]::Value) { return "" }
+
+    $invariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($value -is [datetime]) {
+        return ([datetime]$value).ToString("yyyy-MM-dd HH:mm:ss", $invariantCulture)
+    }
+
+    $parsed = Convert-LogReceiveTime -value $value.ToString() -uid $uid
+    if ($parsed) {
+        return $parsed.ToString("yyyy-MM-dd HH:mm:ss", $invariantCulture)
+    }
+
+    return $value.ToString()
+}
+
+function Write-ErrorLogGui([PSCustomObject]$record, [string]$log_path) {
+    if ($null -eq $record -or [string]::IsNullOrWhiteSpace($record.UID)) {
+        throw "Cannot write error log: record UID is empty."
+    }
+
+    $monthStamp = (Get-Date).ToString("yyyy-MM")
+    $log_file   = Join-Path $log_path "Error_log_$monthStamp.csv"
+
+    if (-not (Test-Path -LiteralPath $log_path)) {
+        New-Item -ItemType Directory -Path $log_path -Force -ErrorAction Stop | Out-Null
+    }
+
+    $recordToWrite = [PSCustomObject]@{
+        UID         = $record.UID
+        PatientID   = $record.PatientID
+        PatientName = $record.PatientName
+        ReceiveTime = ConvertTo-LogReceiveTimeText -value $record.ReceiveTime -uid $record.UID
+        Location    = $record.Location
+        ErrorInfo   = $record.ErrorInfo
+    }
+
+    $recordToWrite | Export-Csv -LiteralPath $log_file -Append -NoTypeInformation -ErrorAction Stop
+}
+
+function Write-OperationalEvent([string]$eventName, [hashtable]$details = @{}) {
+    $fields = foreach ($key in ($details.Keys | Sort-Object)) {
+        "$key=$($details[$key])"
+    }
+    $message = (@($eventName) + @($fields)) -join ' | '
+    Write-AppEventLog $message
 }
 
 function Update-ErrorCountDisplay {
@@ -1060,7 +782,6 @@ function Load-HistoryLogs([datetime]$selectedDate, [bool]$wholeMonth = $false) {
     $period = $selectedDate.ToString('yyyy-MM-dd')
     if ($wholeMonth) { $period = $selectedDate.ToString('yyyy-MM') }
     $script:historyPeriod = $period
-    [void](Write-DiagnosticEvent 'HistoryViewRequested' @{ Period = $period })
     $gridHistory.Rows.Clear()
     $lblHistoryStatus.Text = 'Loading...'
     $btnHistorySearch.Enabled = $false
@@ -1079,7 +800,7 @@ function Load-HistoryLogs([datetime]$selectedDate, [bool]$wholeMonth = $false) {
 function Show-HistoryResult($reply) {
     if (-not $reply.Ok) {
         $lblHistoryStatus.Text = "History unavailable ($($reply.ErrorType))."
-        [void](Write-AuditEvent 'HistoryViewFailed' @{ Period = $script:historyPeriod; ErrorType = $reply.ErrorType })
+        [void](Write-OperationalEvent 'HistoryViewFailed' @{ Period = $script:historyPeriod; ErrorType = $reply.ErrorType })
         $btnHistorySearch.Enabled = $true
         $btnHistoryToday.Enabled = $true
         return
@@ -1101,7 +822,7 @@ function Add-HistoryRows {
     $script:historySummary = $null
     $count = @($summary.Records).Count
     $lblHistoryStatus.Text = "Found: $count | Invalid dates: $($summary.InvalidDates) | Unreadable files: $($summary.UnreadableFiles)"
-    [void](Write-AuditEvent 'HistoryViewCompleted' @{ Period = $script:historyPeriod; Count = $count; InvalidDates = $summary.InvalidDates; UnreadableFiles = $summary.UnreadableFiles })
+    [void](Write-OperationalEvent 'HistoryViewCompleted' @{ Period = $script:historyPeriod; Count = $count; InvalidDates = $summary.InvalidDates; UnreadableFiles = $summary.UnreadableFiles })
     $btnHistorySearch.Enabled = $true
     $btnHistoryToday.Enabled = $true
 }
@@ -1111,7 +832,7 @@ function Search-HistoryByInput {
 
     # [優化 1] 放寬正則表達式，容許 "dd/mm/yyyy" 或 "d/m/yyyy" (如 5/4/2026)
     if ($inputText -notmatch '^(\d{1,2})\/(\d{1,2})\/(\d{4})$') {
-        Write-AuditEvent 'HistoryViewRejected' @{ Reason = 'InvalidFormat' }
+        Write-OperationalEvent 'HistoryViewRejected' @{ Reason = 'InvalidFormat' }
         [System.Windows.Forms.MessageBox]::Show(
             "Please use format dd/mm/yyyy.`nExample: 27/04/2026 or 00/04/2026",
             "Invalid Date Format",
@@ -1126,7 +847,7 @@ function Search-HistoryByInput {
     $yyyy = [int]$matches[3]
 
     if ($mm -lt 1 -or $mm -gt 12 -or $yyyy -eq 0) {
-        Write-AuditEvent 'HistoryViewRejected' @{ Reason = 'InvalidMonthOrYear' }
+        Write-OperationalEvent 'HistoryViewRejected' @{ Reason = 'InvalidMonthOrYear' }
         [System.Windows.Forms.MessageBox]::Show("Use a month from 01 to 12 and a year from 0001 to 9999.", "Invalid Month", 0, 48)
         return
     }
@@ -1138,7 +859,7 @@ function Search-HistoryByInput {
     }
 
     if ($dd -lt 1 -or $dd -gt 31) {
-        Write-AuditEvent 'HistoryViewRejected' @{ Reason = 'InvalidDay' }
+        Write-OperationalEvent 'HistoryViewRejected' @{ Reason = 'InvalidDay' }
         [System.Windows.Forms.MessageBox]::Show("Day must be between 01 and 31, or 00 for whole month.", "Invalid Day", 0, 48)
         return
     }
@@ -1148,7 +869,7 @@ function Search-HistoryByInput {
         $selectedDate = [datetime]::new($yyyy, $mm, $dd)
     } catch {
         # 捕捉像 "31/02/2026" 這種日曆上不存在的無效日期
-        Write-AuditEvent 'HistoryViewRejected' @{ Reason = 'InvalidCalendarDate' }
+        Write-OperationalEvent 'HistoryViewRejected' @{ Reason = 'InvalidCalendarDate' }
         [System.Windows.Forms.MessageBox]::Show("The date does not exist in the calendar (e.g., 31/02/2026).", "Invalid Date", 0, 48)
         return
     }
@@ -1188,10 +909,8 @@ function Show-ClearPrompt {
     $btnBack.Size = New-Object System.Drawing.Size(100, 30)
     $btnBack.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $promptForm.Controls.Add($btnBack)
-    Register-AuditButtons @{ ClearConfirmed = $btnConfirm; ClearCancelled = $btnBack }
 
     $result = $promptForm.ShowDialog($form)
-    [void](Write-DiagnosticEvent 'ClearPromptClosed' @{ Outcome = $result.ToString() })
     $promptForm.Dispose()
 
     return ($result -eq [System.Windows.Forms.DialogResult]::OK)
@@ -1225,18 +944,11 @@ function Show-ClosePrompt {
     $btnCloseAnyway.Size = New-Object System.Drawing.Size(100, 30)
     $promptForm.Controls.Add($btnCloseAnyway)
 
-    Register-AuditButtons @{ CloseAnyway = $btnCloseAnyway }
-    $txtClosePassword.Name = 'ClosePassword'
-    $txtClosePassword.Add_MouseClick({
-        param($sender, $eventArgs)
-        [void](Write-DiagnosticEvent 'ControlClicked' @{ Control = $sender.Name })
-    })
     $btnCloseAnyway.Add_Click({
         if ($txtClosePassword.Text -eq $global:appClosePassword) {
-            [void](Write-DiagnosticEvent 'CloseApproved')
             $promptForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
         } else {
-            [void](Write-AuditEvent 'CloseDenied')
+            [void](Write-OperationalEvent 'CloseDenied')
             [System.Windows.Forms.MessageBox]::Show(
                 "Incorrect password.", 
                 "Access Denied", 
@@ -1251,7 +963,6 @@ function Show-ClosePrompt {
     $promptForm.AcceptButton = $btnCloseAnyway
     
     $result = $promptForm.ShowDialog($form)
-    [void](Write-DiagnosticEvent 'ClosePromptClosed' @{ Outcome = $result.ToString() })
     $promptForm.Dispose()
 
     return ($result -eq [System.Windows.Forms.DialogResult]::OK)
@@ -1261,13 +972,16 @@ function Invoke-AppShutdownCleanup {
     if ($global:hasShutdownCleanup) { return }
     $global:hasShutdownCleanup = $true
     if ($global:isMonitoring) { Write-AppEventLog 'App closed while monitoring was active.' }
+    Save-PendingErrorCsv
+    if ($script:pendingErrors.Count -gt 0) {
+        Write-OperationalEvent 'ErrorCsvRecordsNotWritten' @{ Count = $script:pendingErrors.Count }
+    }
     $global:isMonitoring = $false
     $timer.Stop()
-    $auditHeartbeatTimer.Stop()
     $global:dbPollTimer.Stop()
     foreach ($mode in @($script:jobs.Keys)) {
         try { Stop-QcWorker $script:jobs[$mode] }
-        catch { Write-AuditEvent 'WorkerTerminationFailed' @{ Worker = $mode; ErrorType = $_.Exception.GetType().Name } }
+        catch { Write-OperationalEvent 'WorkerTerminationFailed' @{ Worker = $mode; ErrorType = $_.Exception.GetType().Name } }
         finally { $script:jobs[$mode].Process.Dispose() }
     }
     if ($global:beepPollTimer) { $global:beepPollTimer.Stop() }
@@ -1279,7 +993,7 @@ function Invoke-AppShutdownCleanup {
                 $global:beepPowerShell.Dispose()
             }
         } catch {
-            Write-AuditEvent 'AlertCleanupFailed' @{ ErrorType = $_.Exception.GetType().Name }
+            Write-OperationalEvent 'AlertCleanupFailed' @{ ErrorType = $_.Exception.GetType().Name }
         }
     }
 }
@@ -1329,12 +1043,11 @@ function Read-QcWorker([string]$mode, $job, [int]$timeout) {
     if (-not $job.Process.HasExited -and ($job.Cancelled -or $job.Clock.Elapsed.TotalSeconds -ge $timeout)) {
         if (-not $job.Cancelled) {
             $job.TimedOut = $true
-            [void](Write-DiagnosticEvent 'WorkerTimedOut' @{ Worker = $mode; Seconds = $timeout })
         }
         try { Stop-QcWorker $job }
         catch {
             if (-not $job.KillFailureReported) {
-                [void](Write-AuditEvent 'WorkerTerminationFailed' @{ Worker = $mode; ErrorType = $_.Exception.GetType().Name })
+                [void](Write-OperationalEvent 'WorkerTerminationFailed' @{ Worker = $mode; ErrorType = $_.Exception.GetType().Name })
                 $job.KillFailureReported = $true
             }
         }
@@ -1368,21 +1081,20 @@ function Set-DatabaseRetry([string]$stage, [string]$errorType, [int]$errorCode) 
     $details = @{ Stage = $stage; ErrorType = $errorType; ErrorCode = $errorCode; RetrySeconds = $global:countdown }
     if ($script:dbFailureKey -ne $failureKey) {
         $script:dbFailureKey = $failureKey
-        Write-AuditEvent 'DatabaseQueryFailed' $details
-    } else {
-        Write-DiagnosticEvent 'DatabaseQueryFailed' $details
+        Write-OperationalEvent 'Database query failed. Retrying' $details
     }
 }
 
 function Start-DatabaseCheckAsync {
     $script:dbState = 'Querying database'
-    [void](Write-DiagnosticEvent 'DatabaseQueryStarted' @{ Cycle = $global:loopCount })
     try {
+        $knownUids = @($global:processedUIDSet) + @(foreach ($pending in $script:pendingErrors) {
+            if ($pending.Folder -eq $script:monitorErrorLog) { $pending.Record.UID }
+        })
         $script:jobs.Scan = Start-QcWorker 'Scan' @{
             Database = $script:monitorDatabase
-            LogFolder = $script:monitorErrorLog
             Limit = [int]$numScanLimit.Value
-            KnownUids = @($global:processedUIDSet)
+            KnownUids = $knownUids
         }
         $script:jobs.Scan.Generation = $script:generation
     } catch {
@@ -1391,19 +1103,12 @@ function Start-DatabaseCheckAsync {
 }
 
 function Publish-DatabaseResults($records) {
-    $received = 0
     foreach ($record in $records) {
         if ($null -eq $record -or [string]::IsNullOrWhiteSpace($record.UID)) { continue }
-        if ($global:processedUIDSet.Add($record.UID)) {
-            $script:displayQueue.Enqueue($record)
-            $received++
-        }
-    }
-    if ($received -gt 0) {
-        $script:deliveryNeeded = $true
-        if ($script:jobs.Deliver) { $script:deliveryRequestedDuringRun = $true }
-        $script:nextDelivery = [datetime]::UtcNow
-        [void](Write-DiagnosticEvent 'ErrorsQueuedForDisplay' @{ Count = $received })
+        $key = "$($script:monitorErrorLog)|$($record.UID)"
+        if ($global:processedUIDSet.Contains($record.UID) -or -not $script:pendingErrorKeys.Add($key)) { continue }
+        $script:pendingErrors.Enqueue(@{ Record = $record; Folder = $script:monitorErrorLog; Key = $key })
+        $script:displayQueue.Enqueue($record)
     }
 }
 
@@ -1417,26 +1122,46 @@ function Show-QueuedAlerts {
     }
     if ($displayed -gt 0) {
         Update-ErrorCountDisplay
-        [void](Write-DiagnosticEvent 'NewErrorsDisplayed' @{ Count = $displayed })
         Start-CustomBeepAsync
     }
 }
 
-function Write-AlertDeliveryFailure([string]$failureKey, [hashtable]$details) {
-    if ($script:deliveryFailureKey -ne $failureKey) {
-        $script:deliveryFailureKey = $failureKey
-        Write-AuditEvent 'AlertDeliveryFailed' $details
-    } else {
-        Write-DiagnosticEvent 'AlertDeliveryFailed' $details
+function Save-PendingErrorCsv {
+    if ($script:pendingErrors.Count -eq 0) { return }
+
+    $failedThisPass = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $recordsThisPass = [Math]::Min(20, $script:pendingErrors.Count)
+    $written = 0
+    for ($index = 0; $index -lt $recordsThisPass; $index++) {
+        $pending = $script:pendingErrors.Dequeue()
+        if ($failedThisPass.Contains($pending.Folder)) {
+            $script:pendingErrors.Enqueue($pending)
+            continue
+        }
+        try {
+            Write-ErrorLogGui $pending.Record $pending.Folder
+        } catch {
+            $script:pendingErrors.Enqueue($pending)
+            [void]$failedThisPass.Add($pending.Folder)
+            if ($script:failedCsvFolders.Add($pending.Folder)) {
+                Write-OperationalEvent 'ErrorCsvWriteFailed' @{ ErrorType = $_.Exception.GetType().Name }
+            }
+            continue
+        }
+        [void]$script:pendingErrorKeys.Remove($pending.Key)
+        if ($pending.Folder -eq $script:monitorErrorLog) {
+            [void]$global:processedUIDSet.Add($pending.Record.UID)
+        }
+        if ($script:failedCsvFolders.Remove($pending.Folder)) { Write-OperationalEvent 'ErrorCsvWriteRecovered' }
+        $written++
     }
+    if ($written -gt 0) { Write-AppEventLog "New errors written: $written." }
 }
 
 function Complete-QcWorker([string]$mode, $reply) {
     switch ($mode) {
         'Scan' {
             if (-not $reply.Ok) {
-                $script:deliveryNeeded = $true
-                if ($script:jobs.Deliver) { $script:deliveryRequestedDuringRun = $true }
                 if ($global:isMonitoring -and $reply.ErrorType -ne 'Cancelled') {
                     Set-DatabaseRetry 'Complete' $reply.ErrorType $reply.ErrorCode
                 }
@@ -1444,55 +1169,29 @@ function Complete-QcWorker([string]$mode, $reply) {
             }
             $script:lastSuccess = Get-Date
             if ($script:dbFailures -gt 0) {
-                Write-AuditEvent 'DatabaseRecovered' @{ FailedAttempts = $script:dbFailures }
+                Write-OperationalEvent 'DatabaseRecovered' @{ FailedAttempts = $script:dbFailures }
             }
             $script:dbFailures = 0
             $script:dbFailureKey = $null
             $script:dbState = 'Monitoring'
-            [void](Write-DiagnosticEvent 'DatabaseQueryCompleted' @{ Cycle = $global:loopCount; NewCandidates = @($reply.Result.Records).Count })
             if ($global:isMonitoring) { Publish-DatabaseResults $reply.Result.Records }
         }
         'Baseline' {
             if ($reply.Ok -and $global:isMonitoring) {
                 foreach ($uid in $reply.Result.Uids) { [void]$global:processedUIDSet.Add([string]$uid) }
-                [void](Write-DiagnosticEvent 'AlertHistoryIndexed' @{ Count = $global:processedUIDSet.Count })
             } elseif ($reply.ErrorType -ne 'Cancelled') {
-                [void](Write-AuditEvent 'AlertHistoryIndexFailed' @{ ErrorType = $reply.ErrorType; ErrorCode = $reply.ErrorCode })
-            }
-        }
-        'Deliver' {
-            $script:deliveryNeeded = -not $reply.Ok -or $reply.Result.Pending -gt 0 -or $script:deliveryRequestedDuringRun
-            $script:nextDelivery = [datetime]::UtcNow.AddSeconds(10)
-            if ($reply.Ok) {
-                $script:deliveryStatus = "$($reply.Result.Pending) queued"
-                if ($reply.Result.Failures -gt 0) {
-                    $script:deliveryStatus += ' (retrying)'
-                    Write-AlertDeliveryFailure 'UndeliveredRecords' @{
-                        Pending = $reply.Result.Pending; Failures = $reply.Result.Failures
-                    }
-                } elseif ($script:deliveryFailureKey -and $reply.Result.Pending -eq 0) {
-                    $script:deliveryFailureKey = $null
-                    Write-AuditEvent 'AlertDeliveryRecovered'
-                }
-                [void](Write-DiagnosticEvent 'AlertDeliveryCompleted' @{
-                    Delivered = $reply.Result.Delivered; Pending = $reply.Result.Pending; Failures = $reply.Result.Failures
-                })
-            } else {
-                $script:deliveryStatus = 'retrying'
-                Write-AlertDeliveryFailure "$($reply.ErrorType)/$($reply.ErrorCode)" @{
-                    ErrorType = $reply.ErrorType; ErrorCode = $reply.ErrorCode
-                }
+                [void](Write-OperationalEvent 'AlertHistoryIndexFailed' @{ ErrorType = $reply.ErrorType; ErrorCode = $reply.ErrorCode })
             }
         }
         'History' { Show-HistoryResult $reply }
         'Test' {
             $btnTestDb.Enabled = $true
             if ($reply.Ok) {
-                [void](Write-AuditEvent 'DatabaseTestCompleted')
+                [void](Write-OperationalEvent 'DatabaseTestCompleted')
                 $statusLabel.Text = 'Database connection successful.'
                 [System.Windows.Forms.MessageBox]::Show($form, 'Database connection successful.', 'Success', 0, 64) | Out-Null
             } else {
-                [void](Write-AuditEvent 'DatabaseTestFailed' @{ ErrorType = $reply.ErrorType; ErrorCode = $reply.ErrorCode })
+                [void](Write-OperationalEvent 'DatabaseTestFailed' @{ ErrorType = $reply.ErrorType; ErrorCode = $reply.ErrorCode })
                 [System.Windows.Forms.MessageBox]::Show($form, "Database test failed: $($reply.ErrorType) ($($reply.ErrorCode)).", 'Connection Failed', 0, 16) | Out-Null
             }
         }
@@ -1500,34 +1199,22 @@ function Complete-QcWorker([string]$mode, $reply) {
 }
 
 function Invoke-QcWorkerTick {
-    foreach ($mode in @('Deliver', 'Baseline', 'Scan', 'History', 'Test')) {
+    foreach ($mode in @('Baseline', 'Scan', 'History', 'Test')) {
         $job = $script:jobs[$mode]
         if (-not $job) { continue }
         $timeout = 30
-        if ($mode -in @('Deliver', 'History')) { $timeout = 60 }
+        if ($mode -eq 'History') { $timeout = 60 }
         $reply = Read-QcWorker $mode $job $timeout
-        if ($null -ne $reply) {
-            $script:jobs.Remove($mode)
-            if ($mode -eq 'Scan' -and $job.Generation -ne $script:generation) {
-                $script:deliveryNeeded = $true
-                if ($script:jobs.Deliver) { $script:deliveryRequestedDuringRun = $true }
-            } elseif ($mode -ne 'Baseline' -or $job.Generation -eq $script:generation) {
-                Complete-QcWorker $mode $reply
-            }
-        }
+        if ($null -eq $reply) { continue }
+        $script:jobs.Remove($mode)
+        if ($mode -in @('Scan', 'Baseline') -and $job.Generation -ne $script:generation) { continue }
+        Complete-QcWorker $mode $reply
     }
     Show-QueuedAlerts
     Add-HistoryRows
-    if ($script:deliveryNeeded -and -not $script:jobs.Deliver -and [datetime]::UtcNow -ge $script:nextDelivery) {
-        try {
-            $script:deliveryRequestedDuringRun = $false
-            $script:jobs.Deliver = Start-QcWorker 'Deliver'
-        } catch {
-            $script:nextDelivery = [datetime]::UtcNow.AddSeconds(10)
-            $script:deliveryStatus = 'retrying'
-            $errorType = $_.Exception.GetType().Name
-            Write-AlertDeliveryFailure $errorType @{ ErrorType = $errorType }
-        }
+    if ($script:pendingErrors.Count -gt 0 -and [datetime]::UtcNow -ge $script:nextCsvWrite) {
+        Save-PendingErrorCsv
+        $script:nextCsvWrite = [datetime]::UtcNow.AddSeconds(2)
     }
 }
 
@@ -1541,7 +1228,7 @@ function Invoke-MonitorTick {
             $script:jobs.Baseline = Start-QcWorker 'Baseline' @{ LogFolder = $script:monitorErrorLog }
             $script:jobs.Baseline.Generation = $script:generation
         } catch {
-            Write-AuditEvent 'AlertHistoryIndexFailed' @{ ErrorType = $_.Exception.GetType().Name }
+            Write-OperationalEvent 'AlertHistoryIndexFailed' @{ ErrorType = $_.Exception.GetType().Name }
         }
     }
     if ($script:jobs.Baseline) {
@@ -1552,13 +1239,14 @@ function Invoke-MonitorTick {
         Start-DatabaseCheckAsync
     }
 
+    $script:blinkOn = -not $script:blinkOn
+    $mark = if ($script:blinkOn) { '[*]' } else { '[ ]' }
     $lastChecked = 'Never'
-    if ($script:lastSuccess) { $lastChecked = $script:lastSuccess.ToString('yyyy-MM-dd HH:mm:ss') }
-    $auditWarning = ''
-    if (-not $script:auditWriter -or $script:auditWriter.Failed) { $auditWarning = ' | Audit write problem' }
+    if ($script:lastSuccess) { $lastChecked = $script:lastSuccess.ToString('HH:mm:ss') }
+    $nextCheck = [Math]::Max(0, $global:countdown)
     $state = $script:dbState
-    if ($script:jobs.Scan -and $script:jobs.Scan.TimedOut) { $state = 'Database worker timed out; stopping' }
-    $statusLabel.Text = "$state | Last successful check: $lastChecked | Query: $($global:loopCount) | Alert delivery: $($script:deliveryStatus)$auditWarning"
+    if ($script:jobs.Scan -and $script:jobs.Scan.TimedOut) { $state = 'Database query timed out; waiting for worker to exit' }
+    $statusLabel.Text = "$mark - $mark  Last checked: $lastChecked  |  Next check in ${nextCheck}s  |  Loop: $($global:loopCount)  |  $state"
 }
 
 function Save-Settings {
@@ -1575,7 +1263,7 @@ function Save-Settings {
         ScanLimit    = [int]$numScanLimit.Value
     }
     $settings | ConvertTo-Json | Set-Content -Path $settingsPath -Encoding UTF8 -ErrorAction Stop
-    [void](Write-AuditEvent 'SettingsSaved')
+    [void](Write-OperationalEvent 'SettingsSaved')
     [System.Windows.Forms.MessageBox]::Show("Settings saved to:`n$settingsPath", "Saved", 0, 64)
 }
 
@@ -1609,7 +1297,7 @@ function Load-Settings {
     try {
         $s = Get-Content $settingsPath -Raw | ConvertFrom-Json
         Apply-Settings $s
-        [void](Write-AuditEvent 'SettingsLoaded')
+        [void](Write-OperationalEvent 'SettingsLoaded')
         [System.Windows.Forms.MessageBox]::Show("Settings loaded successfully.", "Loaded", 0, 64)
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Failed to load settings.`n`n$($_.Exception.Message)", "Error", 0, 16)
@@ -1642,7 +1330,6 @@ function Select-FolderWithOpenFileDialog([string]$title, [string]$currentPath) {
 
     try {
         $result = $dialog.ShowDialog($form)
-        [void](Write-DiagnosticEvent 'FolderPickerClosed' @{ Outcome = $result.ToString() })
         if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
             if (Test-Path -LiteralPath $dialog.FileName -PathType Container) {
                 return $dialog.FileName
@@ -1672,9 +1359,9 @@ $timer.Add_Tick({
     try {
         Invoke-MonitorTick
     } catch {
-        [void](Write-AuditEvent 'MonitorTickFailed' @{ ErrorType = $_.Exception.GetType().Name })
+        [void](Write-OperationalEvent 'MonitorTickFailed' @{ ErrorType = $_.Exception.GetType().Name })
         $global:countdown = 5
-        $statusLabel.Text = 'Monitor error; retrying. See the QC02 audit log.'
+        $statusLabel.Text = 'Monitor error; retrying. See the App Event Log CSV.'
     }
 })
 
@@ -1684,107 +1371,13 @@ $global:dbPollTimer.Add_Tick({
     try {
         Invoke-QcWorkerTick
     } catch {
-        [void](Write-AuditEvent 'DatabaseResultHandlingFailed' @{ ErrorType = $_.Exception.GetType().Name })
+        [void](Write-OperationalEvent 'DatabaseResultHandlingFailed' @{ ErrorType = $_.Exception.GetType().Name })
     }
 })
-
-$auditHeartbeatTimer = New-Object System.Windows.Forms.Timer
-$auditHeartbeatTimer.Interval = 30000
-$auditHeartbeatTimer.Add_Tick({ Update-AuditHeartbeat })
-
-Register-AuditButtons ([ordered]@{
-    StartMonitoring = $btnStart
-    StopMonitoring = $btnStop
-    ClearMonitor = $btnClear
-    ToggleMute = $btnMute
-    HistoryToday = $btnHistoryToday
-    HistorySearch = $btnHistorySearch
-    BrowseDatabase = $btnBrowseDb
-    BrowseErrorLog = $btnBrowseLog
-    BrowseAppLog = $btnBrowseAppLog
-    TestDatabase = $btnTestDb
-    TestAlert = $btnTestBeep
-    SaveSettings = $btnSaveSettings
-    LoadSettings = $btnLoadSettings
-    CopyMonitorRow = $menuItemCopy
-    CopyHistoryRow = $menuItemHistoryCopy
-})
-
-$tabControl.Add_SelectedIndexChanged({
-    [void](Write-DiagnosticEvent 'TabViewed' @{ Tab = $tabControl.SelectedTab.Text })
-})
-$tabControl.Add_MouseClick({
-    param($sender, $eventArgs)
-    for ($index = 0; $index -lt $sender.TabCount; $index++) {
-        if ($sender.GetTabRect($index).Contains($eventArgs.Location)) {
-            [void](Write-DiagnosticEvent 'TabClicked' @{ Tab = $sender.TabPages[$index].Text })
-            break
-        }
-    }
-})
-
-$gridErrors.Name = 'MonitorGrid'
-$gridHistory.Name = 'HistoryGrid'
-foreach ($grid in @($gridErrors, $gridHistory)) {
-    $grid.Add_CellMouseClick({
-        param($sender, $eventArgs)
-        [void](Write-DiagnosticEvent 'GridClicked' @{
-            Grid = $sender.Name
-            Row = $eventArgs.RowIndex
-            Column = $eventArgs.ColumnIndex
-            Button = $eventArgs.Button.ToString()
-        })
-    })
-    $grid.Add_CellEnter({
-        param($sender, $eventArgs)
-        [void](Write-DiagnosticEvent 'GridCellEntered' @{
-            Grid = $sender.Name
-            Row = $eventArgs.RowIndex
-            Column = $eventArgs.ColumnIndex
-        })
-    })
-    $grid.Add_Scroll({
-        param($sender, $eventArgs)
-        [void](Write-DiagnosticEvent 'GridScrolled' @{ Grid = $sender.Name; Orientation = $eventArgs.ScrollOrientation.ToString() })
-    })
-}
-
-$inputFields = [ordered]@{
-    HistoryDate = $txtHistoryDate
-    DatabasePath = $txtDbPath
-    ErrorLogPath = $txtLogPath
-    AppEventLogPath = $txtAppLogPath
-    BeepPitch = $numPitch
-    BeepDuration = $numDuration
-    BeepRepeats = $numRepeats
-    BeepInterval = $numInterval
-    PollInterval = $numPollInterval
-    ScanLimit = $numScanLimit
-}
-foreach ($field in $inputFields.GetEnumerator()) {
-    $field.Value.Name = $field.Key
-    $field.Value.Add_Enter({
-        param($sender, $eventArgs)
-        [void](Write-DiagnosticEvent 'InputFocused' @{ Control = $sender.Name })
-    })
-    $field.Value.Add_MouseClick({
-        param($sender, $eventArgs)
-        [void](Write-DiagnosticEvent 'ControlClicked' @{ Control = $sender.Name })
-    })
-    if ($field.Value -is [System.Windows.Forms.NumericUpDown]) {
-        $field.Value.Add_ValueChanged({
-            param($sender, $eventArgs)
-            [void](Write-DiagnosticEvent 'InputChanged' @{ Control = $sender.Name })
-        })
-    } else {
-        $field.Value.Add_TextChanged({
-            param($sender, $eventArgs)
-            [void](Write-DiagnosticEvent 'InputChanged' @{ Control = $sender.Name })
-        })
-    }
-}
 
 # [新增] 點擊 DataGrid 內的 "Checked" 按鈕時的觸發事件
+$gridErrors.Name = 'MonitorGrid'
+$gridHistory.Name = 'HistoryGrid'
 $gridErrors.Add_CellContentClick({
     param($sender, $e)
     
@@ -1795,7 +1388,7 @@ $gridErrors.Add_CellContentClick({
     if ($gridErrors.Columns[$e.ColumnIndex].Name -eq "Action") {
         # 移除該列資料
         $gridErrors.Rows.RemoveAt($e.RowIndex)
-        [void](Write-AuditEvent 'MonitorRowAcknowledged' @{ Row = $e.RowIndex })
+        [void](Write-OperationalEvent 'MonitorRowAcknowledged' @{ Row = $e.RowIndex })
         Update-ErrorCountDisplay
     }
 })
@@ -1806,7 +1399,7 @@ $btnStart.Add_Click({
         $script:monitorErrorLog = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($txtLogPath.Text)
     } catch {
         $statusLabel.Text = 'Check the database and error log paths in Settings.'
-        Write-AuditEvent 'MonitoringStartRejected' @{ ErrorType = $_.Exception.GetType().Name }
+        Write-OperationalEvent 'MonitoringStartRejected' @{ ErrorType = $_.Exception.GetType().Name }
         return
     }
     $script:generation++
@@ -1838,7 +1431,6 @@ $btnStart.Add_Click({
 
     Write-AppEventLog 'Monitoring started.'
     $timer.Start()
-    [void](Write-AuditEvent 'MonitoringStarted' @{ IntervalSeconds = $global:pollSeconds; ScanLimit = [int]$numScanLimit.Value })
 })
 
 $btnStop.Add_Click({
@@ -1847,11 +1439,8 @@ $btnStop.Add_Click({
     $script:generation++
     foreach ($mode in @('Scan', 'Baseline')) {
         try { Stop-QcWorker $script:jobs[$mode] }
-        catch { Write-AuditEvent 'WorkerTerminationFailed' @{ Worker = $mode; ErrorType = $_.Exception.GetType().Name } }
+        catch { Write-OperationalEvent 'WorkerTerminationFailed' @{ Worker = $mode; ErrorType = $_.Exception.GetType().Name } }
     }
-    Write-AuditEvent 'MonitoringStopped'
-    $script:deliveryNeeded = $true
-    if ($script:jobs.Deliver) { $script:deliveryRequestedDuringRun = $true }
     Write-AppEventLog "Monitoring stopped by user."
 
     $btnStart.Enabled        = $true
@@ -1874,7 +1463,7 @@ $btnClear.Add_Click({
         # 使用者點擊了 "Checked"
         $cleared = $gridErrors.Rows.Count
         $gridErrors.Rows.Clear()
-        [void](Write-AuditEvent 'MonitorCleared' @{ Count = $cleared })
+        [void](Write-OperationalEvent 'MonitorCleared' @{ Count = $cleared })
         Update-ErrorCountDisplay
     }
     # 如果使用者點擊 "Back" 或關閉視窗，什麼事都不會發生
@@ -1882,7 +1471,7 @@ $btnClear.Add_Click({
 
 $btnMute.Add_Click({
     $global:isMuted = -not $global:isMuted
-    [void](Write-AuditEvent 'MuteChanged' @{ Muted = $global:isMuted })
+    [void](Write-OperationalEvent 'MuteChanged' @{ Muted = $global:isMuted })
     if ($global:isMuted) {
         $btnMute.Text      = "Unmute"
         $btnMute.BackColor = "LightGray"
@@ -1914,9 +1503,9 @@ $menuItemHistoryCopy.Add_Click({
         $rowText = ($row.Cells | ForEach-Object { $_.Value }) -join "`t"
         try {
             [System.Windows.Forms.Clipboard]::SetText($rowText)
-            [void](Write-AuditEvent 'RowCopied' @{ Grid = $row.DataGridView.Name; Row = $row.Index })
+            [void](Write-OperationalEvent 'RowCopied' @{ Grid = $row.DataGridView.Name; Row = $row.Index })
         } catch {
-            [void](Write-AuditEvent 'RowCopyFailed' @{ ErrorType = $_.Exception.GetType().Name })
+            [void](Write-OperationalEvent 'RowCopyFailed' @{ ErrorType = $_.Exception.GetType().Name })
             $statusLabel.Text = 'Could not copy the selected row.'
         }
     }
@@ -1930,7 +1519,6 @@ $btnBrowseDb.Add_Click({
     $dialog.Title  = "Select Database File"
     try {
         $result = $dialog.ShowDialog($form)
-        [void](Write-DiagnosticEvent 'FilePickerClosed' @{ Control = 'BrowseDatabase'; Outcome = $result.ToString() })
         if ($result -eq [System.Windows.Forms.DialogResult]::OK) { $txtDbPath.Text = $dialog.FileName }
     } finally {
         $dialog.Dispose()
@@ -1955,7 +1543,7 @@ $btnTestDb.Add_Click({
         $script:jobs.Test = Start-QcWorker 'Test' @{ Database = $database }
     } catch {
         $btnTestDb.Enabled = $true
-        Write-AuditEvent 'DatabaseTestFailed' @{ ErrorType = $_.Exception.GetType().Name }
+        Write-OperationalEvent 'DatabaseTestFailed' @{ ErrorType = $_.Exception.GetType().Name }
         $statusLabel.Text = 'Could not start the database test.'
     }
 })
@@ -1966,9 +1554,9 @@ $menuItemCopy.Add_Click({
         $rowText = ($row.Cells | ForEach-Object { $_.Value }) -join "`t"
         try {
             [System.Windows.Forms.Clipboard]::SetText($rowText)
-            [void](Write-AuditEvent 'RowCopied' @{ Grid = $row.DataGridView.Name; Row = $row.Index })
+            [void](Write-OperationalEvent 'RowCopied' @{ Grid = $row.DataGridView.Name; Row = $row.Index })
         } catch {
-            [void](Write-AuditEvent 'RowCopyFailed' @{ ErrorType = $_.Exception.GetType().Name })
+            [void](Write-OperationalEvent 'RowCopyFailed' @{ ErrorType = $_.Exception.GetType().Name })
             $statusLabel.Text = 'Could not copy the selected row.'
         }
     }
@@ -1976,7 +1564,7 @@ $menuItemCopy.Add_Click({
 
 $btnSaveSettings.Add_Click({
     try { Save-Settings } catch {
-        [void](Write-AuditEvent 'SettingsSaveFailed' @{ ErrorType = $_.Exception.GetType().Name })
+        [void](Write-OperationalEvent 'SettingsSaveFailed' @{ ErrorType = $_.Exception.GetType().Name })
         $statusLabel.Text = 'Could not save settings.'
     }
 })
@@ -1992,7 +1580,6 @@ $global:delayedCloseTimer.Add_Tick({
     # 安全地跳出彈窗
     if (Show-ClosePrompt) {
         $global:isCloseApproved = $true
-        $script:closeOutcome = 'UserConfirmed'
         $form.Close()
     } else {
         # 密碼錯誤或按了 X，重置狀態，主程式維持開啟
@@ -2004,8 +1591,7 @@ $form.Add_FormClosing({
     param($sender, $e)
 
     if ($e.CloseReason -eq [System.Windows.Forms.CloseReason]::WindowsShutDown) {
-        Write-AuditEvent 'CloseRequested' @{ Reason = $e.CloseReason.ToString() }
-        $script:closeOutcome = 'WindowsShutdown'
+        Write-OperationalEvent 'CloseRequested' @{ Reason = $e.CloseReason.ToString() }
         return
     }
     if ($global:isCloseApproved) { return }
@@ -2015,7 +1601,7 @@ $form.Add_FormClosing({
 
     # 3. 防止狂點叉叉導致重複觸發
     if ($global:isClosePromptOpen) { return }
-    Write-AuditEvent 'CloseRequested' @{ Reason = $e.CloseReason.ToString() }
+    Write-OperationalEvent 'CloseRequested' @{ Reason = $e.CloseReason.ToString() }
     $global:isClosePromptOpen = $true
 
     # 4. 啟動計時器，讓彈窗在 FormClosing 事件完全結束後才跳出來
@@ -2036,36 +1622,14 @@ if (Test-Path $autoSettingsPath) {
     }
 }
 
-$script:previousWindowState = $form.WindowState
-$form.Add_Resize({
-    if ($form.WindowState -ne $script:previousWindowState) {
-        $script:previousWindowState = $form.WindowState
-        [void](Write-DiagnosticEvent 'WindowStateChanged' @{ State = $form.WindowState.ToString() })
-    }
-})
+$form.Add_Shown({ $btnStart.PerformClick() })
 
-$form.Add_Shown({
-    [void](Write-DiagnosticEvent 'WindowShown')
-    [void](Write-DiagnosticEvent 'TabViewed' @{ Tab = $tabControl.SelectedTab.Text })
-    [void](Write-DiagnosticEvent 'AutoStartRequested')
-    $btnStart.PerformClick()
-})
-
-Start-AuditSession
-$auditHeartbeatTimer.Start()
 $global:dbPollTimer.Start()
 try {
     $form.ShowDialog() | Out-Null
 } catch {
-    $script:closeOutcome = 'UnhandledError'
-    [void](Write-AuditEvent 'UnhandledError' @{ ErrorType = $_.Exception.GetType().FullName; ErrorCode = $_.Exception.HResult })
+    Write-OperationalEvent 'UnhandledError' @{ ErrorType = $_.Exception.GetType().FullName; ErrorCode = $_.Exception.HResult }
     throw
 } finally {
-    try {
-        Invoke-AppShutdownCleanup
-    } finally {
-        Complete-AuditSession $script:closeOutcome
-    }
+    Invoke-AppShutdownCleanup
 }
-
-

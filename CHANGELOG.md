@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-02 — Catch-up scanning and durable alert delivery
+
+- Scan retained errors oldest first after an outage without the previous recent-row window. The configured limit now caps new alerts staged per scan.
+- Run MDB checks in a separate PowerShell process. On timeout, stop the timed-out worker before retrying. Database tests and History reads also run outside the UI.
+- Stage alerts in a Windows-user-encrypted local queue before showing them. After an interruption, retry delivery to each alert's original CSV folder and skip UIDs already written there. New alerts use the receive month when available.
+- Write audit records, app event CSVs and heartbeat markers off the UI thread, directly in the existing App Event Log Folder. Report audit drops when the writer recovers.
+- Search legacy monthly CSVs across month boundaries and prefer a valid recorded receive time over a date inferred from a UID.
+
 ## 2026-12-02 — Monitoring recovery and audit logging
 
 - Retry failed database queries with backoff and display the time of the last successful scan. Request cancellation for overdue queries and wait for the previous worker to finish before starting another.

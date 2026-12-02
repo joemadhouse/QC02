@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-02 — Original status and CSV logging
+
+- Restore the blinking status indicator and countdown. Last checked shows the time of the last successful query.
+- Remove Alert delivery, the on-disk alert queue, detailed audit logging and heartbeat markers.
+- Append directly to the original monthly `Error_log_YYYY-MM.csv` and `AppEvent_log_YYYY-MM.csv` files in their existing settings folders. Retry failed error CSV writes in memory while QC02 is open.
+- Keep catch-up scanning, query timeout recovery and cross-month History searches.
+
 ## 2026-12-02 — Routine logging and temporary diagnostics
 
 - Keep routine logs focused on application and monitoring lifecycle, repeated-failure transitions and recovery, settings changes, alert acknowledgement, copies, and one outcome per History search.

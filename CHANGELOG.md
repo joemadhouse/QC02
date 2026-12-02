@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-02 — Routine logging and temporary diagnostics
+
+- Keep routine logs focused on application and monitoring lifecycle, repeated-failure transitions and recovery, settings changes, alert acknowledgement, copies, and one outcome per History search.
+- Move individual clicks, scrolls, focus changes and routine query details to **Detailed diagnostic logging** in Settings. The option applies to the current session and is off at the next launch.
+- Keep the 30-second heartbeat in the existing marker file under App Event Log Folder. Heartbeats do not add routine audit rows.
+
 ## 2026-12-02 — Catch-up scanning and durable alert delivery
 
 - Scan retained errors oldest first after an outage without the previous recent-row window. The configured limit now caps new alerts staged per scan.

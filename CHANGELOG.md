@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03 — Prevent duplicate monitor windows
+
+- Run background checks with a worker-only entry point. Background processes receive only the worker functions and request over standard input, so they cannot reopen the WinForms monitor.
+- Allow one QC02 monitor window per Windows session. A duplicate manual or scheduled launch exits immediately.
+
 ## 2026-12-02 — Original status and CSV logging
 
 - Restore the blinking status indicator and countdown. Last checked shows the time of the last successful query.

@@ -1,288 +1,316 @@
 ﻿param([ValidateSet('Scan', 'Test', 'Baseline', 'History')][string]$QcWorker)
 
-function Get-LoggedAlertUids([string]$folder) {
-    if (-not [IO.Directory]::Exists($folder)) { return }
-    foreach ($path in [IO.Directory]::EnumerateFiles($folder, 'Error_log_????-??.csv')) {
-        Import-Csv -LiteralPath $path -ErrorAction Stop | ForEach-Object {
-            if (-not [string]::IsNullOrWhiteSpace($_.UID)) { $_.UID.Trim() }
+$script:qcWorkerFunctions = {
+    function Get-LoggedAlertUids([string]$folder) {
+        if (-not [IO.Directory]::Exists($folder)) { return }
+        foreach ($path in [IO.Directory]::EnumerateFiles($folder, 'Error_log_????-??.csv')) {
+            Import-Csv -LiteralPath $path -ErrorAction Stop | ForEach-Object {
+                if (-not [string]::IsNullOrWhiteSpace($_.UID)) { $_.UID.Trim() }
+            }
         }
     }
-}
 
-function Invoke-ScanWorker($settings) {
-    if (-not [IO.File]::Exists($settings.Database)) {
-        throw [IO.FileNotFoundException]::new('The configured MDB could not be opened.')
-    }
-    $processed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($uid in $settings.KnownUids) { [void]$processed.Add([string]$uid) }
-    $builder = New-Object System.Data.OleDb.OleDbConnectionStringBuilder
-    $builder['Provider'] = 'Microsoft.ACE.OLEDB.12.0'
-    $builder['Data Source'] = [string]$settings.Database
-    $builder['OLE DB Services'] = -2
-    $connection = New-Object System.Data.OleDb.OleDbConnection($builder.ConnectionString)
-    $command = $null
-    $reader = $null
-    $records = New-Object 'System.Collections.Generic.List[object]'
-    try {
-        $connection.Open()
-        $command = $connection.CreateCommand()
-        $command.CommandTimeout = 20
-        if ($QcWorker -eq 'Test') {
-            $command.CommandText = 'SELECT TOP 1 UID FROM Receive'
-            [void]$command.ExecuteScalar()
-            return @{ Records = @() }
+    function Invoke-ScanWorker($settings, [bool]$testOnly = $false) {
+        if (-not [IO.File]::Exists($settings.Database)) {
+            throw [IO.FileNotFoundException]::new('The configured MDB could not be opened.')
         }
-
-        $command.CommandText = 'SELECT [Status] FROM [Receive] WHERE 1 = 0'
-        $reader = $command.ExecuteReader()
-        $textStatus = $reader.GetFieldType(0) -eq [string]
-        $reader.Dispose()
+        $processed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($uid in $settings.KnownUids) { [void]$processed.Add([string]$uid) }
+        $builder = New-Object System.Data.OleDb.OleDbConnectionStringBuilder
+        $builder['Provider'] = 'Microsoft.ACE.OLEDB.12.0'
+        $builder['Data Source'] = [string]$settings.Database
+        $builder['OLE DB Services'] = -2
+        $connection = New-Object System.Data.OleDb.OleDbConnection($builder.ConnectionString)
+        $command = $null
         $reader = $null
-
-        # No row window or receive-time cursor. Older rows can become errors later.
-        # Filter text status in PowerShell so older MDBs keep their existing status parsing.
-        $query = 'SELECT [UID], [Status], [ErrorInformation], [ReceiveTime], [PatientName], [PatientID], [Name] FROM [Receive]'
-        if (-not $textStatus) { $query += ' WHERE [Status] = 1' }
-        $command.CommandText = $query + ' ORDER BY [ReceiveTime]'
-        $reader = $command.ExecuteReader()
-        while ($records.Count -lt [int]$settings.Limit -and $reader.Read()) {
-            $status = 0
-            if (-not [int]::TryParse([string]$reader['Status'], [ref]$status) -or $status -ne 1) { continue }
-            $uid = [string]$reader['UID']
-            if ([string]::IsNullOrWhiteSpace($uid)) { continue }
-            $uid = $uid.Trim()
-            if (-not $processed.Add($uid)) { continue }
-
-            $location = switch (([string]$reader['Name']).Trim()) {
-                'DRXEVP04703' { 'OB RM1' }
-                'DRXEVP04704' { 'OB RM2' }
-                'DR1'         { 'NB RM1' }
-                'DR2'         { 'NB RM2' }
-                default       { 'Other' }
-            }
-            $receiveTime = $reader['ReceiveTime']
-            if ($receiveTime -is [datetime]) {
-                $receiveTime = $receiveTime.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-            }
-            $records.Add([pscustomobject][ordered]@{
-                UID         = $uid
-                PatientID   = [string]$reader['PatientID']
-                PatientName = [string]$reader['PatientName']
-                ReceiveTime = [string]$receiveTime
-                Location    = $location
-                ErrorInfo   = [string]$reader['ErrorInformation']
-            })
-        }
-    } finally {
-        if ($reader) { $reader.Dispose() }
-        if ($command) { $command.Dispose() }
-        $connection.Dispose()
-    }
-
-    return @{ Records = @($records.ToArray()) }
-}
-
-function Get-UidReceiveDateTime {
-    param(
-        [string]$uid
-    )
-
-    if ([string]::IsNullOrWhiteSpace($uid)) { return $null }
-
-    $lastSegment = ($uid.Trim() -split '\.')[-1]
-    $dateTimeFragments = New-Object 'System.Collections.Generic.List[string]'
-    $dateFragments = New-Object 'System.Collections.Generic.List[string]'
-
-    if ($lastSegment -match '^(20\d{12})') {
-        [void]$dateTimeFragments.Add($matches[1])
-    }
-
-    foreach ($match in [regex]::Matches($uid, '20\d{12}')) {
-        if (-not $dateTimeFragments.Contains($match.Value)) {
-            [void]$dateTimeFragments.Add($match.Value)
-        }
-    }
-
-    foreach ($fragment in $dateTimeFragments) {
+        $records = New-Object 'System.Collections.Generic.List[object]'
         try {
-            $utcTime = [datetime]::ParseExact(
-                $fragment,
-                "yyyyMMddHHmmss",
-                [System.Globalization.CultureInfo]::InvariantCulture,
-                [System.Globalization.DateTimeStyles]::None
-            )
-            return [datetime]::SpecifyKind($utcTime, [System.DateTimeKind]::Utc).ToLocalTime()
-        } catch {
-            # Try the next UID datetime-like fragment.
-        }
-    }
-
-    if ($lastSegment -match '^(20\d{6})') {
-        [void]$dateFragments.Add($matches[1])
-    }
-
-    foreach ($match in [regex]::Matches($uid, '20\d{6}')) {
-        if (-not $dateFragments.Contains($match.Value)) {
-            [void]$dateFragments.Add($match.Value)
-        }
-    }
-
-    foreach ($fragment in $dateFragments) {
-        try {
-            return [datetime]::ParseExact(
-                $fragment,
-                "yyyyMMdd",
-                [System.Globalization.CultureInfo]::InvariantCulture,
-                [System.Globalization.DateTimeStyles]::None
-            )
-        } catch {
-            # Try the next UID date-like fragment.
-        }
-    }
-
-    return $null
-}
-
-function Convert-LogReceiveTime {
-    param(
-        [string]$value,
-        [string]$uid = $null
-    )
-
-    if (-not [string]::IsNullOrWhiteSpace($value)) {
-        $canonical = [datetime]::MinValue
-        if ([datetime]::TryParseExact($value.Trim(), 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$canonical)) {
-            return $canonical
-        }
-    }
-    $uidDateTime = Get-UidReceiveDateTime -uid $uid
-    $uidDate = $null
-    if ($uidDateTime) { $uidDate = $uidDateTime.Date }
-
-    if ([string]::IsNullOrWhiteSpace($value)) { return $uidDateTime }
-
-    $text             = $value.Trim()
-    $dateStyles       = [System.Globalization.DateTimeStyles]::AllowWhiteSpaces
-    $invariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
-    $usCulture        = [System.Globalization.CultureInfo]::GetCultureInfo("en-US")
-    $hkCulture        = [System.Globalization.CultureInfo]::GetCultureInfo("zh-HK")
-    $candidates       = New-Object 'System.Collections.Generic.List[datetime]'
-
-    $formatGroups = @(
-        @{
-            Culture = $invariantCulture
-            Formats = @("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd H:mm:ss", "yyyy/M/d HH:mm:ss", "yyyy/M/d H:mm:ss")
-        },
-        @{
-            Culture = $hkCulture
-            Formats = @(
-                "yyyy/M/d tt hh:mm:ss",
-                "yyyy/M/d tt h:mm:ss",
-                "yyyy/MM/dd tt hh:mm:ss",
-                "yyyy/MM/dd tt h:mm:ss"
-            )
-        },
-        @{
-            Culture = $usCulture
-            Formats = @(
-                "M/d/yyyy h:mm:ss tt",
-                "MM/dd/yyyy h:mm:ss tt",
-                "M/d/yyyy hh:mm:ss tt",
-                "MM/dd/yyyy hh:mm:ss tt",
-                "M/d/yyyy H:mm:ss",
-                "MM/dd/yyyy HH:mm:ss"
-            )
-        }
-    )
-
-    foreach ($group in $formatGroups) {
-        foreach ($format in $group["Formats"]) {
-            try {
-                $candidate = [datetime]::ParseExact($text, $format, $group["Culture"], $dateStyles)
-                $exists = $false
-                foreach ($existing in $candidates) {
-                    if ($existing.Ticks -eq $candidate.Ticks) {
-                        $exists = $true
-                        break
-                    }
-                }
-                if (-not $exists) {
-                    [void]$candidates.Add($candidate)
-                }
-            } catch {
-                # Try the next explicit format.
+            $connection.Open()
+            $command = $connection.CreateCommand()
+            $command.CommandTimeout = 20
+            if ($testOnly) {
+                $command.CommandText = 'SELECT TOP 1 UID FROM Receive'
+                [void]$command.ExecuteScalar()
+                return @{ Records = @() }
             }
-        }
-    }
 
-    if ($candidates.Count -eq 1) { return $candidates[0] }
-    if ($uidDate) {
-        foreach ($candidate in $candidates) {
-            if ($candidate.Date -eq $uidDate.Date) { return $candidate }
-        }
-    }
-    if ($candidates.Count -gt 0) { return $candidates[0] }
-    return $uidDateTime
-}
+            $command.CommandText = 'SELECT [Status] FROM [Receive] WHERE 1 = 0'
+            $reader = $command.ExecuteReader()
+            $textStatus = $reader.GetFieldType(0) -eq [string]
+            $reader.Dispose()
+            $reader = $null
 
-function Assert-ErrorLogSchema {
-    param([object[]]$records)
+            # No row window or receive-time cursor. Older rows can become errors later.
+            # Filter text status in PowerShell so older MDBs keep their existing status parsing.
+            $query = 'SELECT [UID], [Status], [ErrorInformation], [ReceiveTime], [PatientName], [PatientID], [Name] FROM [Receive]'
+            if (-not $textStatus) { $query += ' WHERE [Status] = 1' }
+            $command.CommandText = $query + ' ORDER BY [ReceiveTime]'
+            $reader = $command.ExecuteReader()
+            while ($records.Count -lt [int]$settings.Limit -and $reader.Read()) {
+                $status = 0
+                if (-not [int]::TryParse([string]$reader['Status'], [ref]$status) -or $status -ne 1) { continue }
+                $uid = [string]$reader['UID']
+                if ([string]::IsNullOrWhiteSpace($uid)) { continue }
+                $uid = $uid.Trim()
+                if (-not $processed.Add($uid)) { continue }
 
-    if ($records.Count -eq 0 -or $null -eq $records[0]) { return }
-
-    $requiredColumns = @("ReceiveTime", "UID", "PatientName", "PatientID", "Location", "ErrorInfo")
-    $columns = @($records[0].PSObject.Properties.Name)
-
-    foreach ($column in $requiredColumns) {
-        if ($columns -notcontains $column) {
-            throw "CSV missing required column: $column"
-        }
-    }
-}
-
-function Find-AlertHistory($settings) {
-    $selectedDate = [datetime]::ParseExact($settings.Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-    $matching = New-Object 'System.Collections.Generic.List[object]'
-    $invalid = 0
-    $unreadable = 0
-    if ([IO.Directory]::Exists($settings.LogFolder)) {
-        foreach ($path in [IO.Directory]::EnumerateFiles($settings.LogFolder, 'Error_log_????-??.csv')) {
-            try {
-                $records = @(Import-Csv -LiteralPath $path -ErrorAction Stop)
-                Assert-ErrorLogSchema -records $records
-            } catch {
-                $unreadable++
-                continue
-            }
-            foreach ($record in $records) {
-                if ([string]::IsNullOrWhiteSpace($record.UID)) { continue }
-                $received = Convert-LogReceiveTime $record.ReceiveTime $record.UID
-                if ($null -eq $received) { $invalid++; continue }
-                if ($settings.WholeMonth) {
-                    if ($received.Year -ne $selectedDate.Year -or $received.Month -ne $selectedDate.Month) { continue }
-                } elseif ($received.Date -ne $selectedDate.Date) { continue }
-                $matching.Add([pscustomobject]@{
-                    ReceiveTime = $received.ToString('yyyy-MM-dd HH:mm:ss')
-                    UID = $record.UID; PatientName = $record.PatientName; PatientID = $record.PatientID
-                    Location = $record.Location; ErrorInfo = $record.ErrorInfo
+                $location = switch (([string]$reader['Name']).Trim()) {
+                    'DRXEVP04703' { 'OB RM1' }
+                    'DRXEVP04704' { 'OB RM2' }
+                    'DR1'         { 'NB RM1' }
+                    'DR2'         { 'NB RM2' }
+                    default       { 'Other' }
+                }
+                $receiveTime = $reader['ReceiveTime']
+                if ($receiveTime -is [datetime]) {
+                    $receiveTime = $receiveTime.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+                }
+                $records.Add([pscustomobject][ordered]@{
+                    UID         = $uid
+                    PatientID   = [string]$reader['PatientID']
+                    PatientName = [string]$reader['PatientName']
+                    ReceiveTime = [string]$receiveTime
+                    Location    = $location
+                    ErrorInfo   = [string]$reader['ErrorInformation']
                 })
             }
+        } finally {
+            if ($reader) { $reader.Dispose() }
+            if ($command) { $command.Dispose() }
+            $connection.Dispose()
+        }
+
+        return @{ Records = @($records.ToArray()) }
+    }
+
+    function Get-UidReceiveDateTime {
+        param(
+            [string]$uid
+        )
+
+        if ([string]::IsNullOrWhiteSpace($uid)) { return $null }
+
+        $lastSegment = ($uid.Trim() -split '\.')[-1]
+        $dateTimeFragments = New-Object 'System.Collections.Generic.List[string]'
+        $dateFragments = New-Object 'System.Collections.Generic.List[string]'
+
+        if ($lastSegment -match '^(20\d{12})') {
+            [void]$dateTimeFragments.Add($matches[1])
+        }
+
+        foreach ($match in [regex]::Matches($uid, '20\d{12}')) {
+            if (-not $dateTimeFragments.Contains($match.Value)) {
+                [void]$dateTimeFragments.Add($match.Value)
+            }
+        }
+
+        foreach ($fragment in $dateTimeFragments) {
+            try {
+                $utcTime = [datetime]::ParseExact(
+                    $fragment,
+                    "yyyyMMddHHmmss",
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    [System.Globalization.DateTimeStyles]::None
+                )
+                return [datetime]::SpecifyKind($utcTime, [System.DateTimeKind]::Utc).ToLocalTime()
+            } catch {
+                # Try the next UID datetime-like fragment.
+            }
+        }
+
+        if ($lastSegment -match '^(20\d{6})') {
+            [void]$dateFragments.Add($matches[1])
+        }
+
+        foreach ($match in [regex]::Matches($uid, '20\d{6}')) {
+            if (-not $dateFragments.Contains($match.Value)) {
+                [void]$dateFragments.Add($match.Value)
+            }
+        }
+
+        foreach ($fragment in $dateFragments) {
+            try {
+                return [datetime]::ParseExact(
+                    $fragment,
+                    "yyyyMMdd",
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    [System.Globalization.DateTimeStyles]::None
+                )
+            } catch {
+                # Try the next UID date-like fragment.
+            }
+        }
+
+        return $null
+    }
+
+    function Convert-LogReceiveTime {
+        param(
+            [string]$value,
+            [string]$uid = $null
+        )
+
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $canonical = [datetime]::MinValue
+            if ([datetime]::TryParseExact($value.Trim(), 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$canonical)) {
+                return $canonical
+            }
+        }
+        $uidDateTime = Get-UidReceiveDateTime -uid $uid
+        $uidDate = $null
+        if ($uidDateTime) { $uidDate = $uidDateTime.Date }
+
+        if ([string]::IsNullOrWhiteSpace($value)) { return $uidDateTime }
+
+        $text             = $value.Trim()
+        $dateStyles       = [System.Globalization.DateTimeStyles]::AllowWhiteSpaces
+        $invariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
+        $usCulture        = [System.Globalization.CultureInfo]::GetCultureInfo("en-US")
+        $hkCulture        = [System.Globalization.CultureInfo]::GetCultureInfo("zh-HK")
+        $candidates       = New-Object 'System.Collections.Generic.List[datetime]'
+
+        $formatGroups = @(
+            @{
+                Culture = $invariantCulture
+                Formats = @("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd H:mm:ss", "yyyy/M/d HH:mm:ss", "yyyy/M/d H:mm:ss")
+            },
+            @{
+                Culture = $hkCulture
+                Formats = @(
+                    "yyyy/M/d tt hh:mm:ss",
+                    "yyyy/M/d tt h:mm:ss",
+                    "yyyy/MM/dd tt hh:mm:ss",
+                    "yyyy/MM/dd tt h:mm:ss"
+                )
+            },
+            @{
+                Culture = $usCulture
+                Formats = @(
+                    "M/d/yyyy h:mm:ss tt",
+                    "MM/dd/yyyy h:mm:ss tt",
+                    "M/d/yyyy hh:mm:ss tt",
+                    "MM/dd/yyyy hh:mm:ss tt",
+                    "M/d/yyyy H:mm:ss",
+                    "MM/dd/yyyy HH:mm:ss"
+                )
+            }
+        )
+
+        foreach ($group in $formatGroups) {
+            foreach ($format in $group["Formats"]) {
+                try {
+                    $candidate = [datetime]::ParseExact($text, $format, $group["Culture"], $dateStyles)
+                    $exists = $false
+                    foreach ($existing in $candidates) {
+                        if ($existing.Ticks -eq $candidate.Ticks) {
+                            $exists = $true
+                            break
+                        }
+                    }
+                    if (-not $exists) {
+                        [void]$candidates.Add($candidate)
+                    }
+                } catch {
+                    # Try the next explicit format.
+                }
+            }
+        }
+
+        if ($candidates.Count -eq 1) { return $candidates[0] }
+        if ($uidDate) {
+            foreach ($candidate in $candidates) {
+                if ($candidate.Date -eq $uidDate.Date) { return $candidate }
+            }
+        }
+        if ($candidates.Count -gt 0) { return $candidates[0] }
+        return $uidDateTime
+    }
+
+    function Assert-ErrorLogSchema {
+        param([object[]]$records)
+
+        if ($records.Count -eq 0 -or $null -eq $records[0]) { return }
+
+        $requiredColumns = @("ReceiveTime", "UID", "PatientName", "PatientID", "Location", "ErrorInfo")
+        $columns = @($records[0].PSObject.Properties.Name)
+
+        foreach ($column in $requiredColumns) {
+            if ($columns -notcontains $column) {
+                throw "CSV missing required column: $column"
+            }
         }
     }
-    return @{ Records = @($matching | Sort-Object ReceiveTime -Descending); InvalidDates = $invalid; UnreadableFiles = $unreadable }
+
+    function Find-AlertHistory($settings) {
+        $selectedDate = [datetime]::ParseExact($settings.Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $matching = New-Object 'System.Collections.Generic.List[object]'
+        $invalid = 0
+        $unreadable = 0
+        if ([IO.Directory]::Exists($settings.LogFolder)) {
+            foreach ($path in [IO.Directory]::EnumerateFiles($settings.LogFolder, 'Error_log_????-??.csv')) {
+                try {
+                    $records = @(Import-Csv -LiteralPath $path -ErrorAction Stop)
+                    Assert-ErrorLogSchema -records $records
+                } catch {
+                    $unreadable++
+                    continue
+                }
+                foreach ($record in $records) {
+                    if ([string]::IsNullOrWhiteSpace($record.UID)) { continue }
+                    $received = Convert-LogReceiveTime $record.ReceiveTime $record.UID
+                    if ($null -eq $received) { $invalid++; continue }
+                    if ($settings.WholeMonth) {
+                        if ($received.Year -ne $selectedDate.Year -or $received.Month -ne $selectedDate.Month) { continue }
+                    } elseif ($received.Date -ne $selectedDate.Date) { continue }
+                    $matching.Add([pscustomobject]@{
+                        ReceiveTime = $received.ToString('yyyy-MM-dd HH:mm:ss')
+                        UID = $record.UID; PatientName = $record.PatientName; PatientID = $record.PatientID
+                        Location = $record.Location; ErrorInfo = $record.ErrorInfo
+                    })
+                }
+            }
+        }
+        return @{ Records = @($matching | Sort-Object ReceiveTime -Descending); InvalidDates = $invalid; UnreadableFiles = $unreadable }
+    }
+
+    function Invoke-QcWorkerRequest([string]$mode, $settings) {
+        if ($mode -in @('Scan', 'Test')) { Add-Type -AssemblyName System.Data }
+        switch ($mode) {
+            'Baseline' { @{ Uids = @(Get-LoggedAlertUids $settings.LogFolder) } }
+            'History' { Find-AlertHistory $settings }
+            'Test' { Invoke-ScanWorker $settings $true }
+            'Scan' { Invoke-ScanWorker $settings }
+            default { throw 'Unknown QC02 worker mode.' }
+        }
+    }
 }
 
+# This bootstrap receives only worker functions, never the GUI script.
+$script:qcWorkerBootstrap = {
+    $ErrorActionPreference = 'Stop'
+    try {
+        $request = [Console]::ReadLine().TrimStart([char]0xFEFF)
+        $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request)) | ConvertFrom-Json
+        . ([scriptblock]::Create($payload.Functions))
+        $result = Invoke-QcWorkerRequest $payload.Mode $payload.Settings
+        $reply = @{ Ok = $true; Result = $result }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        $reply = @{ Ok = $false; ErrorType = $cause.GetType().FullName; ErrorCode = $cause.HResult }
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $reply -Depth 8 -Compress)))
+    [Console]::WriteLine($encoded)
+}
+
+. $script:qcWorkerFunctions
+
+# Accept in-flight launches from the previous QC02 build during an update.
 if ($QcWorker) {
     $ErrorActionPreference = 'Stop'
     try {
-        if ($QcWorker -in @('Scan', 'Test')) { Add-Type -AssemblyName System.Data }
         $request = [Console]::ReadLine().TrimStart([char]0xFEFF)
         $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request)) | ConvertFrom-Json
-        $result = switch ($QcWorker) {
-            'Baseline' { @{ Uids = @(Get-LoggedAlertUids $settings.LogFolder) } }
-            'History' { Find-AlertHistory $settings }
-            default { Invoke-ScanWorker $settings }
-        }
+        $result = Invoke-QcWorkerRequest $QcWorker $settings
         $reply = @{ Ok = $true; Result = $result }
     } catch {
         $cause = $_.Exception.GetBaseException()
@@ -326,7 +354,6 @@ $script:failedCsvFolders = New-Object 'System.Collections.Generic.HashSet[string
 $script:blinkOn = $false
 $script:historyRows = New-Object 'System.Collections.Generic.Queue[object]'
 $script:generation = 0
-$script:workerScriptPath = $PSCommandPath
 $global:hasShutdownCleanup = $false
 $global:isClosePromptOpen = $false
 $global:isCloseApproved = $false
@@ -1002,7 +1029,8 @@ function Start-QcWorker([string]$mode, [hashtable]$settings = @{}) {
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = Join-Path $PSHOME 'powershell.exe'
     if (-not [IO.File]::Exists($info.FileName)) { $info.FileName = Join-Path $PSHOME 'pwsh.exe' }
-    $info.Arguments = '-NoProfile -NonInteractive -File "' + $script:workerScriptPath + '" -QcWorker ' + $mode
+    $bootstrap = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script:qcWorkerBootstrap.ToString()))
+    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $bootstrap
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -1012,7 +1040,11 @@ function Start-QcWorker([string]$mode, [hashtable]$settings = @{}) {
     try {
         $reply = $process.StandardOutput.ReadToEndAsync()
         $diagnostics = $process.StandardError.ReadToEndAsync()
-        $request = ConvertTo-Json -InputObject $settings -Depth 4 -Compress
+        $request = ConvertTo-Json -Depth 6 -Compress -InputObject @{
+            Mode = $mode
+            Settings = $settings
+            Functions = $script:qcWorkerFunctions.ToString()
+        }
         $line = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
         $process.StandardInput.AutoFlush = $true
         $process.StandardInput.NewLine = [Environment]::NewLine
@@ -1624,12 +1656,30 @@ if (Test-Path $autoSettingsPath) {
 
 $form.Add_Shown({ $btnStart.PerformClick() })
 
-$global:dbPollTimer.Start()
+$instance = [System.Threading.Mutex]::new($false, 'Local\QC02.DicomWatchdog.Main')
+$ownsInstance = $false
 try {
-    $form.ShowDialog() | Out-Null
-} catch {
-    Write-OperationalEvent 'UnhandledError' @{ ErrorType = $_.Exception.GetType().FullName; ErrorCode = $_.Exception.HResult }
-    throw
+    try {
+        $ownsInstance = $instance.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $ownsInstance = $true
+    }
+    if (-not $ownsInstance) { return }
+
+    try {
+        $global:dbPollTimer.Start()
+        $form.ShowDialog() | Out-Null
+    } catch {
+        Write-OperationalEvent 'UnhandledError' @{ ErrorType = $_.Exception.GetType().FullName; ErrorCode = $_.Exception.HResult }
+        throw
+    } finally {
+        Invoke-AppShutdownCleanup
+    }
 } finally {
-    Invoke-AppShutdownCleanup
+    try {
+        if ($ownsInstance) { $instance.ReleaseMutex() }
+    } finally {
+        $instance.Dispose()
+        $form.Dispose()
+    }
 }

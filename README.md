@@ -23,7 +23,7 @@ policy override, network client or scheduled task.
 3. 在 Settings 更換初始退出密碼。輸入舊密碼、新密碼、再輸入新密碼後按 Change password。忘記密碼可由提升權限的管理員輸入兩次新密碼並按 Administrator reset。重設會記錄身分和時間。
 4. Save Settings 後關閉設定視窗。日常 Dashboard 以普通權限運行。日後從系統匣選 Administrator Settings。新設定約 3 秒內或本次掃描完成後生效。
 5. 同一 Windows 工作階段再次開啟會喚醒 Dashboard。最小化保留工作列圖示。Stop App、退出、Alt+F4、系統匣 Exit 均需密碼，包括管理員。退出設定視窗不會停止監測。無設定、無驗證資料的空白設定介面可取消。登出或關機會停止監測。
-6. Mute 預設 5 分鐘，右鍵可選 1、5、10、15、30 分鐘。設定可更改預設值及新 UID 是否恢復提示音。System Health 顯示心跳及最後成功查詢。
+6. 右鍵點擊系統匣圖示，選擇 Mute（預設 5 分鐘）或從 Mute for 選擇 1、5、10、15、30 分鐘。設定可更改預設值及新 UID 是否恢復提示音。System Health 顯示心跳及最後成功查詢。
 7. Start with Windows 預設關閉。勾選並儲存會登記 HKLM 的 Run 值 QC02，所有登入者適用。限單一互動工作階段使用。搬移 EXE 前先取消勾選並儲存。
 
 ## 運作及限制

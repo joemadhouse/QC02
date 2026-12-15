@@ -39,6 +39,9 @@ Set-Mute 5
 if(!$global:isMuted){throw 'Mute'}
 Set-Mute 0
 if($global:isMuted){throw 'Unmute'}
+if($panelTop.Controls.Count -ne 4 -or $lblErrorCount.Left -ne ($btnClear.Right+15)){throw 'Monitor toolbar layout'}
+if($btnTestDb.Right+12 -gt $minutes.Left){throw 'Database test button overlaps settings column'}
+if(!$tabSettings.AutoScroll){throw 'Settings must remain accessible on smaller screens'}
 if($form.Text -ne 'DICOM Watchdog' -or !$form.ShowInTaskbar){throw 'Form'}
 $global:isMonitoring=$true
 $ipc.Write(32,[int]0)

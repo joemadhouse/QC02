@@ -16,3 +16,6 @@ The hosted session denied keyboard focus on the masked field. Use the standard W
 
 ### Rejection prompt
 Confirmed a wrong password displays Access Denied. The hosted alert does not expose InvokePattern for OK. Dismiss only that test process's alert with a standard close message before the valid password trial.
+
+### 2026-12-15 · Monitor and Settings layout
+Removed the Monitor mute button and moved Errors Found beside Clear UI List. Timed mute and countdown remain in the tray menu. Shortened Test DB to keep a 20-unit gutter before the Settings column, labelled password confirmation separately and enabled scrolling. Rebuilt the EXE and added Windows layout checks.

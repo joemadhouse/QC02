@@ -74,20 +74,14 @@ $btnClear.Location = New-Object System.Drawing.Point(230, 10)
 $btnClear.Size = New-Object System.Drawing.Size(100, 30)
 $panelTop.Controls.Add($btnClear)
 
-$btnMute = New-Object System.Windows.Forms.Button
-$btnMute.Text = "Mute"
-$btnMute.Location = New-Object System.Drawing.Point(340, 10)
-$btnMute.Size = New-Object System.Drawing.Size(80, 30)
-$btnMute.BackColor = "LightYellow"
-$panelTop.Controls.Add($btnMute)
-$btnMute.Visible = $true
-
 $lblErrorCount = New-Object System.Windows.Forms.Label
 $lblErrorCount.Text = "Errors Found: 0"
-$lblErrorCount.Location = New-Object System.Drawing.Point(435, 15)
+$lblErrorCount.Location = New-Object System.Drawing.Point(($btnClear.Right + 15), 15)
 $lblErrorCount.AutoSize = $true
 $lblErrorCount.Font = New-Object System.Drawing.Font("Arial", 10, [System.Drawing.FontStyle]::Bold)
 $panelTop.Controls.Add($lblErrorCount)
+$panelTop.AutoScroll=$true
+$tabSettings.AutoScroll=$true
 
 # Data Grid
 $gridErrors = New-Object System.Windows.Forms.DataGridView
@@ -214,9 +208,9 @@ $btnBrowseDb.Size = New-Object System.Drawing.Size(30, 25)
 $tabSettings.Controls.Add($btnBrowseDb)
 
 $btnTestDb = New-Object System.Windows.Forms.Button
-$btnTestDb.Text = "Test DB Connection"
+$btnTestDb.Text = "Test DB"
 $btnTestDb.Location = New-Object System.Drawing.Point(530, 17)
-$btnTestDb.Size = New-Object System.Drawing.Size(130, 25)
+$btnTestDb.Size = New-Object System.Drawing.Size(90, 25)
 $tabSettings.Controls.Add($btnTestDb)
 
 # --- Error Log Folder ---
@@ -277,6 +271,7 @@ Add-SettingRow "Scan Limit (records):" 383 $numScanLimit
 
 # Tooltips
 $toolTip = New-Object System.Windows.Forms.ToolTip
+$toolTip.SetToolTip($btnTestDb, "Test DB Connection")
 $toolTip.SetToolTip($numScanLimit,    "Warning: Scanning too many records may slow down each query.`nRecommended: 500-2000 for most environments.")
 $toolTip.SetToolTip($numRepeats,      "Warning: High repeat counts combined with long Duration/Interval`nwill freeze the UI until all beeps finish.`nKeep total beep time well under your Scan Interval.")
 $toolTip.SetToolTip($numDuration,     "Total freeze time = Duration x Repeats + Interval x (Repeats-1).`nMake sure this is less than your Scan Interval.")
@@ -1004,6 +999,7 @@ function Place($control,$y){
 }
 function Caption($text,$y){
     $label=New-Object Windows.Forms.Label
+    $label.AutoSize=$true
     $label.Text=$text
     Place $label $y
 }
@@ -1012,22 +1008,23 @@ Place $minutes 43
 Place $breakMute 73
 Place $auto 102
 Caption 'App event log months (0 = keep all)' 136
-Place $retain 158
+Place $retain 161
 Caption 'Current password (not required for reset)' 202
 $old=New-Object Windows.Forms.TextBox
 $newPass=New-Object Windows.Forms.TextBox
 $confirmPass=New-Object Windows.Forms.TextBox
 foreach($box in $old,$newPass,$confirmPass){$box.UseSystemPasswordChar=$true}
 Place $old 225
-Caption 'New password / confirm' 259
+Caption 'New password' 259
 Place $newPass 282
-Place $confirmPass 312
+Caption 'Confirm password' 315
+Place $confirmPass 338
 $change=New-Object Windows.Forms.Button
 $change.Text='Change password'
-Place $change 349
+Place $change 378
 $reset=New-Object Windows.Forms.Button
 $reset.Text='Administrator reset'
-Place $reset 382
+Place $reset 414
 function Update-Secret([bool]$resetMode){
     try{
         if(!$admin){throw 'Administrator required'}
@@ -1247,27 +1244,14 @@ function Set-Mute([int]$duration){
     $global:isMuted=$duration -gt 0
     $script:muteEnd=$watch.ElapsedMilliseconds+60000*$duration
     if($global:isMuted){
-        $btnMute.BackColor='LightGray'
         if($global:beepPowerShell -and $global:beepPowerShell.InvocationStateInfo.State -eq 'Running'){[void]$global:beepPowerShell.BeginStop($null,$null)}
     }else{
-        $btnMute.Text='Mute'
-        $btnMute.BackColor='LightYellow'
+        if($trayMute){$trayMute.Text='Mute'}
     }
 }
-$btnMute.Visible=$true
 function Switch-Mute {
     if($global:isMuted){Set-Mute 0}else{Set-Mute ([int]$minutes.SelectedItem)}
 }
-$btnMute.Add_Click({Switch-Mute})
-$muteMenu=New-Object Windows.Forms.ContextMenuStrip
-foreach($duration in 1,5,10,15,30){
-    $item=$muteMenu.Items.Add("Mute $duration min")
-    $item.Tag=$duration
-    $item.Add_Click({param($sender,$e) Set-Mute ([int]$sender.Tag)})
-}
-$btnMute.ContextMenuStrip=$muteMenu
-$toolTip.SetToolTip($btnMute,'Click for default duration. Right-click to choose minutes.')
-
 # History Tab Handlers
 $btnHistoryToday.Add_Click({
     $txtHistoryDate.Text = (Get-Date).ToString("dd/MM/yyyy")
@@ -1439,7 +1423,14 @@ $tray.Icon=[Drawing.SystemIcons]::Application
 $tray.Text='QC02'
 $trayMenu=New-Object Windows.Forms.ContextMenuStrip
 $trayMenu.Items.Add('Open Dashboard').Add_Click({Show-Dashboard})
-$trayMenu.Items.Add('Mute / Unmute').Add_Click({Switch-Mute})
+$trayMute=$trayMenu.Items.Add('Mute')
+$trayMute.Add_Click({Switch-Mute})
+$durationMenu=$trayMenu.Items.Add('Mute for')
+foreach($duration in 1,5,10,15,30){
+    $item=$durationMenu.DropDownItems.Add("$duration min")
+    $item.Tag=$duration
+    $item.Add_Click({param($sender,$e) Set-Mute ([int]$sender.Tag)})
+}
 $trayMenu.Items.Add('Run Check Now').Add_Click({if($global:isMonitoring){Check-Database}})
 $trayMenu.Items.Add('Stop / Resume').Add_Click({
     if($global:isMonitoring){Stop-Monitoring}else{Start-Monitoring}
@@ -1485,7 +1476,7 @@ $health.Add_Tick({
         if($global:isMuted){
             $left=$script:muteEnd-$now
             if($left -le 0){Set-Mute 0}
-            else{$btnMute.Text=([timespan]::FromMilliseconds($left)).ToString('mm\:ss')}
+            else{$trayMute.Text='Unmute  ' + ([timespan]::FromMilliseconds($left)).ToString('mm\:ss')}
         }
         $tray.Text=if(!$global:isMonitoring){'QC02 - stopped'}elseif($script:failures){'QC02 - reconnecting'}else{'QC02 - monitoring'}
     }catch{

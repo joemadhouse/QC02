@@ -10,3 +10,6 @@ Hosted Windows PowerShell smoke passed on 5d644e3. Added an isolated GitHub-host
 
 ### UI automation timing
 Packaged EXE started both roles and logged a failed synthetic MDB read on Windows. UI Automation saw the dialog before it could locate the password field. Wait for the masked edit control before driving the prompt.
+
+### Hosted desktop input
+The hosted session denied keyboard focus on the masked field. Use the standard Windows edit and button messages on the synthetic test dialog after verifying its process ID. No change to the EXE or verifier.

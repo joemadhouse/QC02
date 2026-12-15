@@ -24,21 +24,38 @@ function By-Name($node,$name){
 function Invoke-Button($button){
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
+# Hosted runners have no keyboard focus. Address only controls of this test's own process.
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class TestControls {
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,int cmd);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder b,int n);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string s);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+    public static void Fill(int handle, uint expected, string value) {
+        var dialog=new IntPtr(handle);
+        uint pid;
+        GetWindowThreadProcessId(dialog,out pid);
+        if(pid!=expected) throw new Exception("Unexpected test window");
+        var edit=IntPtr.Zero; var button=IntPtr.Zero;
+        for(var h=GetWindow(dialog,5);h!=IntPtr.Zero;h=GetWindow(h,2)){
+            var b=new StringBuilder(256); GetClassName(h,b,b.Capacity);
+            string c=b.ToString().ToUpperInvariant();
+            if(c.Contains(".EDIT.") || c=="EDIT") edit=h;
+            if(c.Contains(".BUTTON.") || c=="BUTTON") button=h;
+        }
+        if(edit==IntPtr.Zero || button==IntPtr.Zero)throw new Exception("Missing dialog controls");
+        if(SendMessage(edit,12,IntPtr.Zero,value)==IntPtr.Zero)throw new Exception("Text entry failed");
+        if(!PostMessage(button,245,IntPtr.Zero,IntPtr.Zero))throw new Exception("Button click failed");
+    }
+}
+'@
 function Enter-Password($dialog,$value){
     Start-Sleep -Milliseconds 700
-    $box=Wait-Until 'password field' {
-        $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) |
-            Where-Object {$_.Current.IsPassword -or $_.Current.ClassName -match 'EDIT' -or $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit'} |
-            Select-Object -First 1
-    }
-    try{
-        $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($value)
-    }catch{
-        Add-Type -AssemblyName System.Windows.Forms
-        $box.SetFocus()
-        [Windows.Forms.SendKeys]::SendWait('^a'+$value)
-    }
-    Invoke-Button (By-Name $dialog 'Exit')
+    [TestControls]::Fill($dialog.Current.NativeWindowHandle,$uiPid,$value)
 }
 $desktop=[System.Windows.Automation.AutomationElement]::RootElement
 $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
@@ -54,7 +71,8 @@ try{
         if($p.Count -eq 2){$p}
     }
     if(!($children.CommandLine -match ' Dashboard ') -or !($children.CommandLine -match ' Engine ')){throw 'Missing role'}
-    'Both roles launched'
+    $uiPid=($children | Where-Object {$_.CommandLine -match ' Dashboard '}).ProcessId
+    'Both roles launched' 
     $cfg=@{DbPath="$tmp\missing.mdb";LogPath=$tmp;AppLogPath=$tmp;ScanLimit=10;PollInterval=1;MuteMinutes=5;BreakMute=$true;Revision='synthetic'}
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\QC02' -Name Settings -Value ($cfg|ConvertTo-Json -Compress)
     $null=Wait-Until 'MDB failure logged' {

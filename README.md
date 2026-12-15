@@ -1,5 +1,13 @@
 # QC02 · Windows 10 Pro x64 · RA600 v8.0
 
+## 下載（work 分支測試版）
+
+- **[QC02.exe](https://github.com/joemadhouse/QC02/raw/refs/heads/work/dist/QC02.exe)**　只需執行程式，下載此檔即可。
+- [work.zip](https://github.com/joemadhouse/QC02/archive/refs/heads/work.zip)　包含完整源碼、測試及執行檔。解壓後開啟 `dist/QC02.exe`。
+- [SHA256SUMS](dist/SHA256SUMS)　核對 EXE 的 SHA-256 雜湊值。
+
+首次使用請先參閱下方的環境要求及測試步驟。
+
 This branch ships **dist/QC02.exe** for offline acceptance testing on QC02.
 The original qc02.ps1 is preserved for comparison only. Do not launch both versions.
 A portable executable still requires Windows PowerShell 5.1, WinForms, local script execution

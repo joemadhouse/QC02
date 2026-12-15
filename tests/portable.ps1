@@ -25,8 +25,19 @@ function Invoke-Button($button){
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 function Enter-Password($dialog,$value){
-    $box=Find-Ui $dialog ([System.Windows.Automation.AutomationElement]::ControlTypeProperty) ([System.Windows.Automation.ControlType]::Edit)
-    $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($value)
+    Start-Sleep -Milliseconds 700
+    $box=Wait-Until 'password field' {
+        $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object {$_.Current.IsPassword -or $_.Current.ClassName -match 'EDIT' -or $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit'} |
+            Select-Object -First 1
+    }
+    try{
+        $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($value)
+    }catch{
+        Add-Type -AssemblyName System.Windows.Forms
+        $box.SetFocus()
+        [Windows.Forms.SendKeys]::SendWait('^a'+$value)
+    }
     Invoke-Button (By-Name $dialog 'Exit')
 }
 $desktop=[System.Windows.Automation.AutomationElement]::RootElement
@@ -57,6 +68,7 @@ try{
     $dialog=Wait-Until 'password dialog' {By-Name $desktop 'QC02 - Exit'}
     Enter-Password $dialog 'wrong'
     $denied=Wait-Until 'rejection' {By-Name $desktop 'Access Denied'}
+    Start-Sleep -Milliseconds 500
     Invoke-Button (By-Name $denied 'OK')
     Start-Sleep -Milliseconds 500
     if($hostApp.HasExited){throw 'Wrong password closed dashboard'}

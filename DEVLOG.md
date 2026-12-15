@@ -7,3 +7,6 @@ Base main a00c520b4e141e70a27594ab93303c6af65f90b6. Original script retained.
 
 ### Windows validation
 Hosted Windows PowerShell smoke passed on 5d644e3. Added an isolated GitHub-hosted executable integration test covering launch, a missing synthetic database, duplicate launch and password prompts. No QC02 data or production machine involved.
+
+### UI automation timing
+Packaged EXE started both roles and logged a failed synthetic MDB read on Windows. UI Automation saw the dialog before it could locate the password field. Wait for the masked edit control before driving the prompt.

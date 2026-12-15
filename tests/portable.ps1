@@ -21,9 +21,6 @@ function Find-Ui($node,$property,$expected){
 function By-Name($node,$name){
     Find-Ui $node ([System.Windows.Automation.AutomationElement]::NameProperty) $name
 }
-function Invoke-Button($button){
-    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-}
 # Hosted runners have no keyboard focus. Address only controls of this test's own process.
 Add-Type -TypeDefinition @'
 using System;
@@ -35,6 +32,11 @@ public static class TestControls {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder b,int n);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string s);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+    public static void Dismiss(int handle,uint expected) {
+        var h=new IntPtr(handle); uint pid;
+        GetWindowThreadProcessId(h,out pid);
+        if(pid!=expected || !PostMessage(h,16,IntPtr.Zero,IntPtr.Zero))throw new Exception("Test alert close failed");
+    }
     public static void Fill(int handle, uint expected, string value) {
         var dialog=new IntPtr(handle);
         uint pid;
@@ -87,7 +89,8 @@ try{
     Enter-Password $dialog 'wrong'
     $denied=Wait-Until 'rejection' {By-Name $desktop 'Access Denied'}
     Start-Sleep -Milliseconds 500
-    Invoke-Button (By-Name $denied 'OK')
+    [TestControls]::Dismiss($denied.Current.NativeWindowHandle,$uiPid)
+    'Wrong password refused'
     Start-Sleep -Milliseconds 500
     if($hostApp.HasExited){throw 'Wrong password closed dashboard'}
     Enter-Password $dialog '0094'

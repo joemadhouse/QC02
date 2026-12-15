@@ -13,3 +13,6 @@ Packaged EXE started both roles and logged a failed synthetic MDB read on Window
 
 ### Hosted desktop input
 The hosted session denied keyboard focus on the masked field. Use the standard Windows edit and button messages on the synthetic test dialog after verifying its process ID. No change to the EXE or verifier.
+
+### Rejection prompt
+Confirmed a wrong password displays Access Denied. The hosted alert does not expose InvokePattern for OK. Dismiss only that test process's alert with a standard close message before the valid password trial.

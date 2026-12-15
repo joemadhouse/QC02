@@ -4,3 +4,6 @@ Base main a00c520b4e141e70a27594ab93303c6af65f90b6. Original script retained.
 - Added a native supervisor, local bidirectional heartbeat, shutdown acknowledgement, single instance per session and bounded paired recovery.
 - Added elevated machine settings, password change/reset and audit, optional logon startup, timed mute and quiet database retries.
 - Linux cross-build, static parity checks and simulated host lifecycle tests. Windows/ACE workstation acceptance outstanding. See README for limits and rollback.
+
+### Windows validation
+Hosted Windows PowerShell smoke passed on 5d644e3. Added an isolated GitHub-hosted executable integration test covering launch, a missing synthetic database, duplicate launch and password prompts. No QC02 data or production machine involved.

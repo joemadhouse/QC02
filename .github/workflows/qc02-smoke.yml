@@ -14,3 +14,5 @@ jobs:
           persist-credentials: false
       - shell: powershell
         run: ./tests/windows.ps1
+      - shell: powershell
+        run: ./tests/portable.ps1

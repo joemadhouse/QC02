@@ -1,0 +1,16 @@
+name: QC02 Windows smoke
+on:
+  push:
+    branches: [work]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: ./tests/windows.ps1

@@ -1,0 +1,6 @@
+## 2026-12-15 · work · portable acceptance build
+Base main a00c520b4e141e70a27594ab93303c6af65f90b6. Original script retained.
+- Split the original WinForms dashboard and read-only Receive query into two PowerShell processes.
+- Added a native supervisor, local bidirectional heartbeat, shutdown acknowledgement, single instance per session and bounded paired recovery.
+- Added elevated machine settings, password change/reset and audit, optional logon startup, timed mute and quiet database retries.
+- Linux cross-build, static parity checks and simulated host lifecycle tests. Windows/ACE workstation acceptance outstanding. See README for limits and rollback.
